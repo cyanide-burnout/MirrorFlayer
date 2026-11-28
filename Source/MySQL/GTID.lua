@@ -137,6 +137,16 @@ local function add(state, transaction)
   state[transaction.tsid] = normalize(intervals)
 end
 
+-- Whether a transaction is in a set
+local function covers(state, transaction)
+  for _, interval in ipairs(state[transaction.tsid] or {}) do
+    if transaction.gno >= interval[1] and transaction.gno <= interval[2] then
+      return true
+    end
+  end
+  return false
+end
+
 -- Current binlog position of the server as a GTID set string
 local function position(connection)
   local _, rows = connection:query('SELECT @@GLOBAL.gtid_mode, @@GLOBAL.gtid_executed')
@@ -297,6 +307,7 @@ return {
   parse    = parse,
   format   = format_set,
   add      = add,
+  covers   = covers,
   gtid     = gtid,
   request  = request
 }

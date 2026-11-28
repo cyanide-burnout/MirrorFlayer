@@ -154,6 +154,43 @@ function Session:position()
   return self.slot .. '/' .. start
 end
 
+-- Where the snapshot of a load alone stands, before the load: a temporary
+-- slot made with an exported snapshot gives its consistent point exactly;
+-- the loader takes the snapshot and the slot goes at once, so it holds no
+-- WAL. The stream does not apply to the table the transactions committed
+-- before that point: the snapshot has them
+function Session:boundary()
+  local connection = self.connection
+  local name       = self.slot .. '_fill'
+  local _, rows = connection:query('CREATE_REPLICATION_SLOT ' .. protocol.identifier(name) ..
+    ' TEMPORARY LOGICAL pgoutput EXPORT_SNAPSHOT')
+  local point, snapshot = rows[1][2], rows[1][3]
+  if self.loader ~= nil then
+    self.loader:close()
+  end
+  self.loader = open(self.config, self.host, self.port, false)
+  self.loader:query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT ' ..
+    protocol.literal(snapshot))
+  connection:query('DROP_REPLICATION_SLOT ' .. protocol.identifier(name))
+  return point
+end
+
+-- Whether a transaction is in the snapshot of a table loaded alone in this
+-- session: it commits (lsn, the current transaction's by default) before
+-- the consistent point. A streamed transaction tells its commit only at the
+-- end
+function Session:covered(source, lsn)
+  if source.boundary == nil then
+    return false
+  end
+  lsn = lsn or (self.transaction ~= nil and self.transaction.lsn or nil)
+  if lsn == nil then
+    return false
+  end
+  source.bound = source.bound or output.lsn(source.boundary)
+  return lsn < source.bound
+end
+
 -- Reads the tables in one query, a SELECT of each, values converted:
 -- each(source, row) for every row, done(source) at the end of a table. In the
 -- snapshot of the slot after position(), else in a snapshot of its own (tables
@@ -205,6 +242,7 @@ end
 function Session:relation(message)
   local source                     = self.sources[message.namespace .. '.' .. message.name]
   self.relations[message.relation] = message
+  message.unbound                  = nil
   if source == nil then
     self.handler:unmapped(message.namespace, message.name)
     return
@@ -228,6 +266,13 @@ function Session:relation(message)
     return result
   end
   local positions = source.identity == message.relation and bind() or nil
+  if positions == nil and (self:covered(source) or (self.streaming ~= nil and source.boundary ~= nil)) then
+    -- A relation the snapshot of the table has passed, or one of a streamed
+    -- transaction whose commit is not known yet: nothing of it is applied
+    -- now, it is bound again with the first change outside the snapshot
+    message.unbound = true
+    return
+  end
   if positions == nil then
     local before = source.identity
     self.handler:refresh(source)
@@ -270,9 +315,6 @@ function Session:change(message)
   if relation == nil then
     errors.fatal('pgoutput: change of relation %d before its description', message.relation)
   end
-  if relation.source == nil then
-    return
-  end
   -- A change of a streamed transaction goes to it with the xid of its
   -- subtransaction, which a Stream Abort may drop
   local changes, subxids
@@ -284,11 +326,41 @@ function Session:change(message)
   else
     error(failure('pgoutput: change outside of a transaction'), 0)
   end
-  if subxids ~= nil then
-    table.insert(subxids, message.xid)
+  local function add(item)
+    table.insert(changes, item)
+    if subxids ~= nil then
+      table.insert(subxids, message.xid)
+    end
   end
+  if self.streaming ~= nil then
+    -- Whether the snapshot of a table has it is known at the Stream Commit:
+    -- the changes of an unbound relation wait for it as messages
+    if relation.unbound then
+      if self.sources[relation.namespace .. '.' .. relation.name] ~= nil then
+        add({ deferred = message, relation = relation })
+      end
+    elseif relation.source ~= nil then
+      add(self:entry(relation, message))
+    end
+    return
+  end
+  if relation.unbound then
+    local source = self.sources[relation.namespace .. '.' .. relation.name]
+    if source == nil or self:covered(source) then
+      return
+    end
+    self:relation(relation)
+  end
+  if relation.source == nil or relation.unbound or self:covered(relation.source) then
+    return
+  end
+  add(self:entry(relation, message))
+end
+
+-- The change of a message of a bound relation: { source, operation, old, new }
+function Session:entry(relation, message)
   if message.kind == 'I' then
-    table.insert(changes, { relation.source, 'insert', nil, row(relation, message.new) })
+    return { relation.source, 'insert', nil, row(relation, message.new) }
   elseif message.kind == 'U' then
     local new = row(relation, message.new)
     local old = row(relation, message.old)
@@ -302,10 +374,36 @@ function Session:change(message)
         end
       end
     end
-    table.insert(changes, { relation.source, 'update', old, new })
-  else
-    table.insert(changes, { relation.source, 'delete', row(relation, message.old), nil })
+    return { relation.source, 'update', old, new }
   end
+  return { relation.source, 'delete', row(relation, message.old), nil }
+end
+
+-- The changes of a streamed transaction at its commit (lsn): what the
+-- snapshot of a table loaded alone has goes, waiting messages are decoded
+function Session:settle(items, lsn)
+  local changes = {}
+  for _, item in ipairs(items) do
+    if item.truncated ~= nil then
+      if not self:covered(item.truncated, lsn) then
+        self.handler:truncated(item.truncated)
+      end
+    elseif item.deferred ~= nil then
+      local relation = item.relation
+      local source   = self.sources[relation.namespace .. '.' .. relation.name]
+      if source ~= nil and not self:covered(source, lsn) then
+        if relation.unbound then
+          self:relation(relation)
+        end
+        if relation.source ~= nil and not relation.unbound then
+          table.insert(changes, self:entry(relation, item.deferred))
+        end
+      end
+    elseif not self:covered(item[1], lsn) then
+      table.insert(changes, item)
+    end
+  end
+  return changes
 end
 
 -- Stream Abort: the whole transaction, or the changes of a subtransaction
@@ -339,7 +437,8 @@ function Session:message(payload)
   elseif kind == 'c' then
     local stream = self.streams[message.xid]
     self.streams[message.xid] = nil
-    self.handler:commit(stream and stream.changes or {}, self.slot .. '/' .. output.format(message.finish), message.time)
+    self.handler:commit(self:settle(stream and stream.changes or {}, message.lsn),
+      self.slot .. '/' .. output.format(message.finish), message.time)
     self.confirmed = message.finish
     if clock.time() - self.reported >= 1 then
       self:feedback(false)
@@ -347,7 +446,8 @@ function Session:message(payload)
   elseif kind == 'A' then
     self:abort(message)
   elseif kind == 'B' then
-    self.transaction = { changes = {} }
+    -- lsn: where the transaction commits, to compare with a boundary
+    self.transaction = { changes = {}, lsn = message.lsn }
   elseif kind == 'C' then
     local transaction = self.transaction
     self.transaction  = nil
@@ -364,10 +464,18 @@ function Session:message(payload)
   elseif kind == 'I' or kind == 'U' or kind == 'D' then
     self:change(message)
   elseif kind == 'T' then
+    -- In a streamed transaction it waits for the Stream Commit: an abort
+    -- drops it with the rest
+    local stream = self.streaming ~= nil and self.streams[self.streaming] or nil
     for _, id in ipairs(message.relations) do
       local relation = self.relations[id]
       if relation ~= nil and relation.source ~= nil then
-        self.handler:truncated(relation.source)
+        if stream ~= nil then
+          table.insert(stream.changes, { truncated = relation.source })
+          table.insert(stream.subxids, message.xid)
+        elseif not self:covered(relation.source) then
+          self.handler:truncated(relation.source)
+        end
       end
     end
   end

@@ -140,7 +140,7 @@ cleanup() {
 
 cleanup
 trap cleanup EXIT INT TERM
-mkdir -p "$WORK/data" "$WORK/late" "$WORK/discover" "$WORK/certs" "$WORK/krb"
+mkdir -p "$WORK/data" "$WORK/late" "$WORK/discover" "$WORK/documents" "$WORK/certs" "$WORK/krb"
 
 echo "building Support.so"
 printf 'FROM %s\nRUN apt-get update -qq >/dev/null && apt-get install -y -qq libsodium23 >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
@@ -249,4 +249,7 @@ phase resume data
 phase purge data
 phase late late
 phase discover discover
+if [ "$SERVER" = mysql ]; then
+  phase documents documents
+fi
 echo "all phases passed ($SERVER_IMAGE, TLS $TLS, thread $THREAD, compress $COMPRESS, binlog compress $BINLOG_COMPRESS, row image $ROW_IMAGE, partial JSON $PARTIAL_JSON, GTID $GTID)"

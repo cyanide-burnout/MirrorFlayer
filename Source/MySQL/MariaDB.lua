@@ -59,6 +59,19 @@ local function add(state, transaction)
   state[transaction.domain] = transaction.gtid
 end
 
+-- Whether a transaction is in a state: its domain is there with a sequence
+-- number not below its own (the sequence of a domain only grows)
+local function covers(state, transaction)
+  local item = state[transaction.domain]
+  if item == nil then
+    return false
+  end
+  local function sequence(value)
+    return tonumber64(string.match(value, '%-(%d+)$'))
+  end
+  return sequence(transaction.gtid) <= sequence(item)
+end
+
 -- GTID_EVENT: { domain, gtid, standalone }
 local function gtid(header)
   local data     = header.data
@@ -87,6 +100,7 @@ end
 
 return {
   add      = add,
+  covers   = covers,
   position = position,
   parse    = parse,
   format   = format,

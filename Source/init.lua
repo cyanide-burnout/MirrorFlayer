@@ -160,6 +160,7 @@ local function new(config, handlers)
     order    = {},
     loaders  = {},
     pending  = {},
+    boundaries = {},
     ignored  = { databases = {}, tables = {} },
     status   = 'created',
     stats   = { transactions = 0, rows = 0, loads = 0, fills = 0, split = 0 }
@@ -249,9 +250,15 @@ function Replica:bind()
   end
   self.positions = store.position(self.config.position, self.config.key, self.config.name, self.config.type)
   -- What the position keeps for the tables, once after start(): the tables
-  -- to be loaded alone when the process stopped, their identities
+  -- to be loaded alone when the process stopped, their identities, the
+  -- boundaries of their loads alone
   if not self.restored then
-    local pending, identities = self.positions:tables()
+    local pending, identities, boundaries = self.positions:tables()
+    for id, boundary in pairs(boundaries) do
+      if self.sources[id] and #self.sources[id].specs > 0 then
+        self.boundaries[id] = self.boundaries[id] or boundary
+      end
+    end
     for id, reason in pairs(pending) do
       if self.sources[id] and #self.sources[id].specs > 0 then
         self.pending[id] = self.pending[id] or reason
@@ -272,7 +279,8 @@ end
 function Replica:specs()
   local specs = {}
   for index, source in ipairs(self.order) do
-    specs[index] = { id = source.id, database = source.database, table = source.table }
+    specs[index] = { id = source.id, database = source.database, table = source.table,
+      boundary = self.boundaries[source.id] }
   end
   return specs, self.handlers.discover ~= nil
 end
@@ -352,12 +360,13 @@ end
 -- the driver (the OID of PostgreSQL) that changed since is a table made anew
 -- under the name, even with no change after it: it is loaded alone, in this
 -- session when it starts, in a new one from the stream
-function Replica:columns(id, columns, identity)
+function Replica:columns(id, columns, identity, streaming)
   local source   = self.sources[id]
   local previous = source.columns
   if identity ~= nil then
-    if source.identity ~= nil and source.identity ~= identity then
-      self.pending[id] = self.pending[id] or 'replaced in the source'
+    -- In the stream the driver has seen the change itself (a DDL, a new OID)
+    if source.identity ~= nil and source.identity ~= identity and not streaming then
+      self.pending[id] = self.pending[id] or 'replaced or changed in the source'
     end
     if source.identity ~= identity then
       source.identity = identity
@@ -384,6 +393,7 @@ function Replica:columns(id, columns, identity)
   for _, target in ipairs(source.targets) do
     target:bind(columns)
   end
+  return false
 end
 
 function Replica:position()
@@ -393,23 +403,31 @@ end
 
 -- Stores the position with the tables to be loaded alone, so a process that
 -- stops before it loads them does not lose them
+-- The identities changed in the stream go with it, so they always belong to
+-- the position stored
 function Replica:store(state, time)
-  self.positions:put(state, time, self.pending)
+  if self.identified then
+    self.positions:put(state, time, { pending = self.pending, identities = self:identities() })
+    self.identified = false
+  else
+    self.positions:put(state, time, { pending = self.pending })
+  end
 end
 
--- Stores the identities of the tables when they changed; it waits for the
--- first position when there is none yet
-function Replica:remember()
-  if not self.identified then
-    return
-  end
+function Replica:identities()
   local identities = {}
   for id, source in pairs(self.sources) do
     if source.identity ~= nil then
       identities[id] = source.identity
     end
   end
-  if self.positions:keep(self.pending, identities) then
+  return identities
+end
+
+-- Stores the identities of the tables when they changed; it waits for the
+-- first position when there is none yet
+function Replica:remember()
+  if self.identified and self.positions:keep({ pending = self.pending, identities = self:identities() }) then
     self.identified = false
   end
 end
@@ -497,10 +515,17 @@ function Replica:load_finish(id)
   return item.loader.written, deleted, store.aborts() - item.aborts
 end
 
-function Replica:loaded(state)
-  self.pending = {}
+function Replica:loaded(state, bounds)
+  self.pending    = {}
+  self.boundaries = {}
+  if bounds ~= nil then
+    for _, source in ipairs(self.order) do
+      self.boundaries[source.id] = bounds
+    end
+  end
   store.transaction(function ()
     self:store(state, clock.time())
+    self.positions:keep({ pending = self.pending, boundaries = self.boundaries })
   end)
   self:remember()
   self.stats.loads    = self.stats.loads + 1
@@ -509,10 +534,13 @@ function Replica:loaded(state)
   self.flush_needed   = false
 end
 
--- A table loaded alone leaves the tables kept with the position
-function Replica:filled(id)
-  self.pending[id] = nil
-  self.positions:keep(self.pending)
+-- A table loaded alone leaves the tables kept with the position, and its
+-- boundary is kept there in the same write: a later session does not repeat
+-- over the snapshot what it has either
+function Replica:filled(id, boundary)
+  self.pending[id]    = nil
+  self.boundaries[id] = boundary
+  self.positions:keep({ pending = self.pending, boundaries = self.boundaries })
   self.stats.fills = self.stats.fills + 1
 end
 
@@ -633,12 +661,35 @@ function Replica:commit(changes, state, event_time, xid)
   local statements = {}
   for _, change in ipairs(changes) do
     for _, target in ipairs(self.sources[change[1]].targets) do
-      table.insert(statements, { target, change[2], change[3], change[4] })
+      table.insert(statements, { target, change[2], change[3], change[4], change[7] == true, change[1] })
     end
   end
   local waiting = xid ~= nil and self:waiting(false) or nil
   local atomic  = store.apply(statements, function (item)
-    item[1]:apply(item[2], item[3], item[4])
+    if not item[5] then
+      item[1]:apply(item[2], item[3], item[4])
+      return
+    end
+    -- A change the snapshot of a load alone may or may not have: a duplicate
+    -- on a unique key may say it has, or be a conflict of its own (a unique
+    -- index only the space has, a trigger). The table is loaded alone again,
+    -- which settles either: it converges, or it fails on the same conflict
+    -- for all to see. The request goes with the position of this transaction.
+    -- The change is undone whole first: a key change deletes the old key
+    -- before it writes the new one
+    local savepoint = box.savepoint()
+    local status, problem = pcall(item[1].apply, item[1], item[2], item[3], item[4])
+    if not status then
+      -- Anything else goes as it is: a yield of a trigger has aborted the
+      -- transaction, which Store repeats in smaller pieces
+      if not (type(problem) == 'cdata' and problem.code == box.error.TUPLE_FOUND) then
+        error(problem, 0)
+      end
+      box.rollback_to_savepoint(savepoint)
+      self:say('warn', '%s: a change the load alone may have held on a unique key, loading it again: %s', item[6],
+        tostring(problem))
+      self:refill(item[6], 'a change the load alone may have held on a unique key')
+    end
   end, function ()
     self:store(state, event_time)
     if waiting ~= nil then
@@ -716,6 +767,7 @@ function Replica:start()
   self.restored     = false
   self.loaders      = {}
   self.pending      = {}
+  self.boundaries   = {}
   self.ignored      = { databases = {}, tables = {} }
   self.reconnecting = false
   self.status       = 'starting'
@@ -749,6 +801,13 @@ function Replica:stop()
   running.names[self.config.name] = nil
   running.keys[slot(self.config)] = nil
   self:cleanup()
+  -- The position the stream reached, with the tables to be loaded alone
+  if self.positions ~= nil then
+    local status, problem = pcall(self.flush, self)
+    if not status then
+      self:say('error', 'the position is not stored: %s', tostring(problem))
+    end
+  end
   self:unregister()
   self.status = 'stopped'
 end
@@ -778,6 +837,9 @@ function Replica:reconnect(tables)
   end
   for _, id in ipairs(tables or {}) do
     self.pending[id] = 'asked for by reconnect()'
+    -- Kept with the position at the next write, a heartbeat of an idle
+    -- source included
+    self.dirty = true
   end
   self.reconnecting = true
   return self
@@ -813,5 +875,5 @@ end
 
 return {
   new      = new,
-  _VERSION = '3.1.0'
+  _VERSION = '3.2.0'
 }

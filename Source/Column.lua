@@ -31,9 +31,10 @@ local NULL = box.NULL
 -- it has. Compared with rawequal.
 local UNCHANGED = setmetatable({}, { __tostring = function () return 'UNCHANGED' end })
 
--- A value a source sent as changes of the stored one (a partial JSON update of
--- MySQL whose row image has no old value): module.patch(stored, diffs, mode)
--- makes the new value of the stored one
+-- A value a source sent as changes of a document the row image does not have
+-- (a partial JSON update of MySQL under MINIMAL or NOBLOB): the driver reads
+-- the document from the source instead (MirrorFlayer.MySQL, documents()); it
+-- never reaches a sink
 local PATCH = { __tostring = function () return 'PATCH' end }
 
 local function patch(module, diffs, mode)

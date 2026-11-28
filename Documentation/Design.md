@@ -21,16 +21,22 @@ Usage and values are in the [README](../README.md).
   continuing from its position skips the transaction it may have been applying
   when it stopped. `resetReplication()` of Registry truncates the space, which
   makes the next start do a full load.
-* **Full load** (first start, error 1236, `reload()`): the GTID state
-  (`@@gtid_binlog_pos`, `@@gtid_executed` on MySQL) is read first, then all tables are selected with
-  one `COM_QUERY`, a `SELECT` of each separated with `;` (`CLIENT_MULTI_STATEMENTS`), one round
+* **Full load** (first start, error 1236, `reload()`): with GTIDs every
+  table is read in one consistent snapshot (`START TRANSACTION WITH
+  CONSISTENT SNAPSHOT`, as `boundary()` of a load alone): MariaDB starts the
+  stream at the exact position of the snapshot, repeating nothing; MySQL at
+  the set before it, every table bounded by it and by the set after the load,
+  so the window between is handled as for a load alone. The snapshot is held
+  for the whole load (as `mysqldump --single-transaction` does). Without
+  GTIDs the binlog position is read first and each table is read as its
+  `SELECT` sees it. Either way all tables are selected with one `COM_QUERY`, a `SELECT` of each separated with `;` (`CLIENT_MULTI_STATEMENTS`), one round
   trip for the load, and their results streamed one after another; rows are written over the space
   in batches with `fiber.yield()` between them, then rows absent from the snapshot are deleted,
   so spaces never go empty. The server waits meanwhile with the next result (`net_write_timeout`,
   60 s by default, against seconds of deleting). Changes made during the load come again from the
   binlog; applying is idempotent (`INSERT` → `replace`, `DELETE` of a missing
-  row does nothing), so the overlap is safe; a JSON diff without its old
-  document in the image is the exception (see *Row images and partial JSON*).
+  row does nothing, a JSON diff without its old document reads the document
+  from the source), so the overlap is safe.
   The stored position is taken away (`forget()`) before the load begins, the
   PostgreSQL slot is made anew: a process that stops during the load starts
   with a full load again rather than streaming from a position that no longer
@@ -134,6 +140,44 @@ MySQL). Tarantool 3.x (LuaJIT).
   it, and the table is loaded alone in the session that describes it. The
   binlog needs no identity: a stream from the stored position brings the DDL
   again.
+* **Boundaries of loads alone.** Before a table is loaded alone the driver
+  takes the position its snapshot stands at (`session:boundary()`): MariaDB
+  starts a consistent snapshot and converts `binlog_snapshot_file` and
+  `_position` with `BINLOG_GTID_POS()`, exact; MySQL reads `gtid_executed`
+  and then starts a consistent snapshot, every GTID of the set being
+  committed in the engine before it is there; PostgreSQL makes a temporary
+  slot with an exported snapshot, the loader takes it and the slot is dropped
+  at once, the consistent point exact. MySQL has no exact point without
+  `FLUSH TABLES WITH READ LOCK`: it reads `gtid_executed` with the snapshot
+  in one round trip, a lower bound (a GTID is in the set only after its
+  commit in the engine), and again after the load, an upper bound (every
+  transaction of the snapshot has its GTID there by then). Under the lower
+  bound a transaction is skipped, above the upper one applied; between them
+  it may or may not be in the snapshot: it is applied (`change[7]`), and a
+  duplicate on a unique key, which may say the snapshot has it or be a
+  conflict of the space itself (an index only it has, a trigger), undoes the
+  change whole (a savepoint: a key change deletes the old key before it
+  writes the new one) and loads the table alone again, the request stored with the
+  position of the transaction: the load converges, or fails on the same
+  conflict for all to see.
+  MySQL with file positions has none (a position before a snapshot may be
+  ahead of it). The Runner gives the
+  boundary to the sources it loaded; the driver skips everything of such a
+  table in a transaction the boundary has (`covers()` of the GTID dialects,
+  the commit LSN of Begin below the point in PostgreSQL): its rows, its
+  table map before any comparison with the description, its DDL. So a
+  repeat over the snapshot never fails on a unique key nor decodes an old
+  row by the new layout, and `predates()` comes only for rows after the
+  boundary, which always load the table again.
+* **Layouts.** The binlog of MySQL has no column names
+  (`binlog_row_metadata=MINIMAL`): the identity of a MySQL table is its
+  layout, names and column types in order, kept with the position. One that
+  changed since loads the table alone, with its boundary over the old rows.
+  In the stream the layout is taken at `refresh` after a DDL; rows whose
+  table map has another number of columns than the description load the
+  table alone (`predates`). Two columns of one type swapped by a DDL the
+  stream has not reached while it lags are not seen: the description is
+  newer than the rows and the binlog has no names to tell it.
 * **Failures.** Every failed session, after it is logged and reported in
   `stat()`, goes to `sink:failed()` as plain data `{ message, code, host,
   port, fatal, reload }`, which crosses from a thread as it is, and from there
@@ -425,10 +469,19 @@ its bit set comes as diffs: a 4-byte length, then for each an operation byte
 `[last]`) and, but for remove, the value in binary JSON, lengths as
 length-encoded integers. `MirrorFlayer.MySQL.JSON` keeps JSON as a tree with
 the types of its numbers, applies the diffs to the old document of the before
-image or, when the image lacks it, to the stored one (a `Column.patch` that
-`Store` resolves; it crosses from a thread as data: applied to the stored
-document it is not idempotent, so a repeat of the stream over a newer load
-applies it twice), and renders the tree in
+image. When the image lacks it (`MINIMAL`, `NOBLOB`) the diffs are not applied
+at all: applied to the stored document they would not repeat safely, and the
+stream repeats what a load already has. The column comes as a `Column.patch`
+inside the driver only; at the commit of the transaction `documents()` reads
+the documents of those rows from the source by their primary keys (described
+with the columns, `COLUMN_KEY`), one `SELECT ... WHERE key IN (...)` per table
+over the second connection of the Runner, and puts them in place of the
+patches. The other columns stay as the event has them, so a unique column
+moves in the order of the stream rather than with a row read from the future.
+A row the source no longer has keeps its stored document (`UNCHANGED`): a later
+event deletes or rewrites it. A key column of a kind that cannot be written as
+a literal, or a table without a primary key (whose image has the old document
+anyway), stops the replicator. Nothing of this reaches a sink, and renders the tree in
 the json mode: Lua values, or the text MySQL prints, object keys by length and
 then by bytes as its binary form keeps them, the text of doubles and decimals
 as it was. Opaque values inside JSON (DECIMAL, DATE, TIME, DATETIME,

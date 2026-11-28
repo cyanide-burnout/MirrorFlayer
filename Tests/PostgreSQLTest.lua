@@ -915,6 +915,86 @@ local function discover()
   ok(kept[5] == nil and replica:stat().loads == loads,
     'a table kept to load alone is loaded at the start, then left (%s, %d full loads)', tostring(kept[5]),
     replica:stat().loads - loads)
+  caught_up(replica)
+  -- A reconnect(tables) not done yet is kept with the position when the
+  -- replicator stops: the next start loads the table
+  local count = replica:stat().fills
+  replica:reconnect({ 'Fresh.Goods' })
+  replica:stop()
+  kept = positions.space:get(positions.key)
+  if replica:stat().fills == count then
+    ok(type(kept[5]) == 'table' and kept[5]['Fresh.Goods'] ~= nil,
+      'a reconnect(tables) not done yet is kept with the position by stop() (%s)', tostring(kept[5]))
+  end
+  replica:start()
+  wait(function ()
+    return replica:stat().fills >= count + 1 and replica:stat().status == 'streaming'
+  end, 'the table asked for by reconnect() loaded after a restart', 10)
+  caught_up(replica)
+  -- A load alone has a boundary: the repeat of the stream does not apply to
+  -- the table what its snapshot has, so a unique column moved meanwhile does
+  -- not hold the repeat on a duplicate
+  box.schema.space.create('Mails', { if_not_exists = true })
+  box.space.Mails:create_index('ID', { if_not_exists = true, parts = { 1, 'unsigned' } })
+  box.space.Mails:create_index('Email', { if_not_exists = true, unique = true,
+    parts = { { 2, 'string', is_nullable = true } } })
+  exec('CREATE TABLE "Fresh"."Mails" ("ID" INTEGER PRIMARY KEY, "Email" VARCHAR(20) UNIQUE)',
+    'GRANT SELECT ON "Fresh"."Mails" TO replica', [[INSERT INTO "Fresh"."Mails" VALUES (1, 'a')]])
+  replica:map('Fresh', 'Mails', 'Mails', { 'ID', 'Email' })
+  replica:reconnect({ 'Fresh.Mails' })
+  wait(function ()
+    return box.space.Mails:get(1) ~= nil
+  end, 'Fresh.Mails mapped', 10)
+  caught_up(replica)
+  replica:stop()
+  local before_moves = positions.space:get(positions.key)[2]
+  exec([[INSERT INTO "Fresh"."Mails" VALUES (2, 'b')]], 'DELETE FROM "Fresh"."Mails" WHERE "ID" = 2',
+    [[UPDATE "Fresh"."Mails" SET "Email" = 'b' WHERE "ID" = 1]])
+  positions.space:update(positions.key, { { '=', 5, { ['Fresh.Mails'] = 'kept by the test' } } })
+  replica:start()
+  caught_up(replica)
+  local mail = box.space.Mails:get(1)
+  ok(mail ~= nil and mail[2] == 'b' and box.space.Mails:get(2) == nil and replica:stat().error == nil,
+    'the stream does not repeat over a load alone what its snapshot has: %s, %s', tostring(mail),
+    tostring(replica:stat().error))
+  -- The boundary is kept with the position: a session that ends before the
+  -- stored position passes it (here the position put back before the moves)
+  -- does not repeat them over the snapshot either
+  replica:stop()
+  kept = positions.space:get(positions.key)
+  ok(type(kept[7]) == 'table' and kept[7]['Fresh.Mails'] ~= nil, 'the boundary of a load alone is kept (%s)',
+    tostring(kept[7]))
+  positions.space:update(positions.key, { { '=', 2, before_moves } })
+  replica:start()
+  caught_up(replica)
+  mail = box.space.Mails:get(1)
+  ok(mail ~= nil and mail[2] == 'b' and box.space.Mails:get(2) == nil and replica:stat().error == nil,
+    'a later session does not repeat over the snapshot what it has: %s, %s', tostring(mail),
+    tostring(replica:stat().error))
+  -- The same in a transaction large enough to be streamed (S/E/c, with
+  -- logical_decoding_work_mem=64kB): whether the snapshot has it is known at
+  -- its Stream Commit
+  replica:stop()
+  exec('BEGIN', [[INSERT INTO "Fresh"."Mails" SELECT g, 'm' || g FROM generate_series(10, 3000) g]],
+    [[INSERT INTO "Fresh"."Mails" VALUES (3, 'c')]], 'DELETE FROM "Fresh"."Mails" WHERE "ID" = 3',
+    [[UPDATE "Fresh"."Mails" SET "Email" = 'c' WHERE "ID" = 1]], 'COMMIT')
+  positions.space:update(positions.key, { { '=', 5, { ['Fresh.Mails'] = 'kept by the test' } } })
+  replica:start()
+  caught_up(replica)
+  mail = box.space.Mails:get(1)
+  ok(mail ~= nil and mail[2] == 'c' and box.space.Mails:get(3) == nil and box.space.Mails:count() == 2992 and
+    replica:stat().error == nil, 'a streamed transaction the snapshot has is not repeated: %s, %d rows, %s',
+    tostring(mail), box.space.Mails:count(), tostring(replica:stat().error))
+  -- A TRUNCATE in a streamed transaction waits for its Stream Commit: rolled
+  -- back, neither handlers.truncate nor a load alone comes
+  local fills_before = replica:stat().fills
+  exec('BEGIN', [[INSERT INTO "Fresh"."Mails" SELECT g, 'r' || g FROM generate_series(5000, 8000) g]],
+    'TRUNCATE "Fresh"."Mails"', 'ROLLBACK',
+    [[UPDATE "Fresh"."Mails" SET "Email" = 'd' WHERE "ID" = 1]])
+  caught_up(replica)
+  ok(truncated['Fresh.Mails'] == nil and replica:stat().fills == fills_before and box.space.Mails:get(1)[2] == 'd' and
+    box.space.Mails:count() == 2992, 'a streamed TRUNCATE rolled back is not applied (%s calls, %d fills, %d rows)',
+    tostring(truncated['Fresh.Mails']), replica:stat().fills - fills_before, box.space.Mails:count())
   replica:stop()
   exec("SELECT pg_drop_replication_slot('mirrorflayer_discover')", 'DROP SCHEMA "Fresh" CASCADE',
     'DROP SCHEMA "Ignored" CASCADE', 'DELETE FROM "Registry"."Gateways" WHERE "BMC" IN (9, 10)')

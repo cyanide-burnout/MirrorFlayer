@@ -40,13 +40,44 @@ Requires Tarantool 3.x and
   of MySQL (`binlog_row_value_options=PARTIAL_JSON`) are read: a column a row
   image lacks keeps the value the target space has, a JSON diff is applied to
   the old document; a function target gets `NULL` for what it cannot know.
-  A JSON diff whose old document the image lacks (`MINIMAL`, `NOBLOB`) is
-  applied to the stored one and is not idempotent: where the stream repeats
-  what a load already has (after a table loaded alone, a full load, a split
-  transaction repeated after a crash) it is applied twice. `PARTIAL_JSON`
-  wants `binlog_row_image=FULL`, whose before image carries the document;
+  A JSON diff whose old document the image lacks (`MINIMAL`, `NOBLOB`) is not
+  applied: the document is read whole from the source by the primary key of
+  its row, one query per table and transaction over a second connection, so
+  a repeat of the stream over a newer load gives the right document; the
+  other columns come from the event;
 * or PostgreSQL 12 or later with `wal_level=logical`, free replication slots
   and WAL senders, and a publication of the mapped tables.
+
+## 3.2
+
+* A JSON diff of MySQL without its old document reads the document from the
+  source instead of patching the stored one (see the requirements above); a table
+  with such diffs needs a primary key of integers, decimals, strings or
+  bytes.
+* A table loaded alone has a boundary: the position its snapshot stands at
+  (a consistent snapshot of MariaDB, a temporary slot of PostgreSQL; MySQL
+  bounds it by the GTID sets before the snapshot and after the load, and a
+  change between them that meets a duplicate on a unique key loads the table
+  alone again, which converges or shows the conflict as an error). The stream does not apply to the
+  table what the snapshot has: a repeat of old rows can no longer hold on a
+  unique key, nor be decoded by a layout the table has since. Without GTIDs
+  (MySQL file positions) there is none, as before: such a repeat may hold on
+  a unique key, and columns of one type swapped while away are not seen.
+* A full load with GTIDs reads every table in one consistent snapshot:
+  MariaDB streams from its exact position, MySQL bounds every table as for
+  a load alone; a repeat over the snapshot no longer meets a unique key.
+* The layout of a MySQL table (names and types in order) is kept with the
+  position, as the OID of PostgreSQL: a table changed while the replicator
+  was away, two columns of one type swapped included, is loaded alone. In
+  the stream such a swap is seen only when the stream is not behind the DDL
+  (the binlog has no names).
+* A `reconnect(tables)` not done yet is kept with the position by the next
+  heartbeat and by `stop()`.
+* Names of DDL statements of MySQL: comments are taken out only outside
+  quotes and backticks, `db . table` with spaces is a qualified name.
+* The Runner keeps a second connection for the session when the documents of
+  JSON diffs are read; describing a table again or an unmapped one takes it
+  when it is there, otherwise one of its own as before.
 
 ## 3.0
 
@@ -545,6 +576,12 @@ without GTIDs (the position is a binlog file and offset).
    replicator was stopped: `alter` at the start, rows from before the DDL
    skipped, the table loaded alone, no full load; `handlers.fail` for a host
    that is not there.
+6. `documents` (MySQL) — JSON diffs without their old document (run with
+   `PARTIAL_JSON=1 ROW_IMAGE=MINIMAL`): a diff repeated over a load alone that
+   has it, a unique column moved while stopped, a nested path of a row deleted
+   later with a load alone that saw the delete, a key changed with a diff and
+   then deleted, streamed diffs, a table without a primary key; the same checks
+   hold under `FULL`.
 
 `Tests/RemoteTest.sh host` copies the tree to a Docker host over ssh and
 runs the test there with the same variables:

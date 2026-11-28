@@ -12,10 +12,12 @@
 --   unmapped(database, table, columns)
 --                                   an unmapped database (table nil) or table met;
 --                                   true when the application handles it
---   columns(id, columns, identity)  bind the targets of a table to its columns (nil: it
---                                   is gone); identity (the OID of PostgreSQL) changed:
---                                   it is loaded alone; true: handlers.alter asks to
---                                   reconnect, nothing is bound
+--   columns(id, columns, identity, streaming)
+--                                   bind the targets of a table to its columns (nil: it
+--                                   is gone); an identity (OID of PostgreSQL, layout of
+--                                   MySQL) changed since the last session: it is loaded
+--                                   alone; true: handlers.alter asks to reconnect,
+--                                   nothing is bound
 --   position()                      the stored position or nil
 --   flags()                         reload, flush: a full load is asked for
 --   load_begin(id, flush)           a table is loaded, its spaces emptied first
@@ -23,9 +25,10 @@
 --   load_finish(id)                 written, deleted, aborts
 --   forget()                        a full load begins: the stored position is taken
 --                                   away until it is done
---   loaded(state)                   the full load is done at the position
+--   loaded(state, bounds)           the full load is done at the position, its snapshot
+--                                   bounded so for every table (MySQL)
 --   needs(id)                       why it is loaded alone before the stream, or nil
---   filled(id)                      it was loaded alone
+--   filled(id, boundary)            it was loaded alone, its snapshot at the boundary
 --   refill(id, reason)              load it alone in a new session after the current
 --                                   transaction
 --   truncated(id)                   it was truncated: handlers.truncate, then refill
@@ -93,7 +96,8 @@ function Runner:adopt()
   local specs, discovering = self.sink:specs()
   self.sources, self.order, self.databases = {}, {}, {}
   for _, spec in ipairs(specs) do
-    local source            = { id = spec.id, database = spec.database, table = spec.table }
+    -- boundary: where the snapshot of its last load alone stands
+    local source            = { id = spec.id, database = spec.database, table = spec.table, boundary = spec.boundary }
     self.sources[source.id] = source
     self.databases[source.database] = true
     table.insert(self.order, source)
@@ -109,10 +113,17 @@ function Runner:describe(connection, sources)
   if #sources == 0 then
     return
   end
-  local described = connection:describe(sources)
+  self:columns(sources, connection:describe(sources))
+end
+
+-- Binds the targets of the tables to the columns described. A table whose
+-- identity changed since the last session (the OID of PostgreSQL, the layout
+-- of MySQL) is loaded alone in this one; in the stream (streaming) the
+-- driver decides, the identity is only taken
+function Runner:columns(sources, described, streaming)
   local reconnect = false
   for _, source in ipairs(sources) do
-    if self.sink:columns(source.id, described[source], source.identity) then
+    if self.sink:columns(source.id, described[source], source.identity, streaming) then
       reconnect = true
     else
       source.columns = described[source]
@@ -124,14 +135,58 @@ function Runner:describe(connection, sources)
   end
 end
 
--- Describes a table again over a connection of its own while the stream
--- holds the current one (the driver asks for it after DDL)
-function Runner:refresh(source)
-  local connection = self.driver.connect(self.config, self.host, self.port)
-  local status, problem = pcall(self.describe, self, connection, { source })
-  connection:close()
+-- Runs action(connection), which only queries, over a second connection to
+-- the host of the session while the stream holds the first. With keep it is
+-- opened once and kept for the session (the documents of JSON diffs come
+-- with transactions); otherwise the kept one is taken when there is one, or
+-- one is opened for the action alone (a replication connection of PostgreSQL
+-- takes a WAL sender, not to be held for a rare describe). A kept one may
+-- have been closed by the server meanwhile (wait_timeout): the action runs
+-- once more over a new one, whose failure is the failure
+function Runner:aside(action, keep)
+  local kept = self.spare ~= nil
+  local connection = self.spare or self.driver.connect(self.config, self.host, self.port)
+  if keep then
+    self.spare = connection
+  end
+  local status, result = pcall(action, connection)
+  if not status or (not kept and not keep) then
+    if connection == self.spare then
+      self.spare = nil
+    end
+    pcall(connection.close, connection)
+  end
   if not status then
-    error(problem, 0)
+    if kept and not (type(result) == 'table' and result.fatal) then
+      return self:aside(action, keep)
+    end
+    error(result, 0)
+  end
+  return result
+end
+
+-- Describes a table again while the stream goes on (the driver asks for it
+-- after DDL)
+function Runner:refresh(source)
+  local sources = { source }
+  self:columns(sources, self:aside(function (connection)
+    return connection:describe(sources)
+  end), true)
+end
+
+-- Reads columns of rows of a table by their primary keys while the stream
+-- goes on (the documents of JSON diffs of MySQL)
+function Runner:read(source, primary, indexes, keys)
+  return self:aside(function (connection)
+    return connection:read(source, primary, indexes, keys)
+  end, true)
+end
+
+-- The snapshot of a load ends, even when there was nothing to load (a start
+-- with handlers.discover and no mapping); a driver without one has nothing
+function Runner:release(connection)
+  if connection.release ~= nil then
+    connection:release()
   end
 end
 
@@ -173,15 +228,18 @@ end
 -- made meanwhile come again from the stream and applying them is idempotent
 function Runner:load(connection, flush)
   self.sink:forget()
-  local state   = connection:position()
+  -- bounds: the snapshot of the load bounded from both sides (MySQL), the
+  -- boundary of every table; otherwise the stream starts where it stands
+  local state, bounds = connection:position()
   local started = clock.time()
   self.sink:report({ status = 'loading' })
   self:say('info', 'full load at %s%s', state ~= '' and state or '(start)', flush and ', spaces emptied' or '')
   self:fill(connection, self.order, flush)
+  self:release(connection)
   for _, source in ipairs(self.order) do
-    source.loaded = true
+    source.boundary = bounds
   end
-  self.sink:loaded(state)
+  self.sink:loaded(state, bounds)
   self:say('info', 'full load done in %.1f s', clock.time() - started)
   return state
 end
@@ -202,26 +260,26 @@ function Runner:refill(connection)
   end
   if #wanted > 0 then
     self.sink:report({ status = 'loading' })
+    -- The snapshot of the load is where the stream stops applying to them
+    local boundary = connection:boundary()
     self:fill(connection, wanted, false)
+    self:release(connection)
     for _, source in ipairs(wanted) do
-      source.loaded = true
-      self.sink:filled(source.id)
+      source.boundary = boundary
+      self.sink:filled(source.id, boundary)
     end
   end
 end
 
--- Columns of an unmapped table as { name, type } over a connection of its
--- own, as refresh() does; nil when it cannot be described (dropped meanwhile)
+-- Columns of an unmapped table as { name, type } over the second connection,
+-- as refresh() does; nil when it cannot be described (dropped meanwhile)
 function Runner:inspect(source)
-  local status, described = pcall(function ()
-    local connection = self.driver.connect(self.config, self.host, self.port)
-    local done, result = pcall(connection.describe, connection, { source })
-    connection:close()
-    if not done then
-      error(result, 0)
-    end
-    return result[source] or error('it does not exist or is not visible', 0)
+  local status, described = pcall(self.aside, self, function (connection)
+    return connection:describe({ source })[source] or false
   end)
+  if status and not described then
+    status, described = false, 'it does not exist or is not visible'
+  end
   if not status then
     self:say('warn', '%s: not described: %s', source.id, tostring(described))
     return nil
@@ -258,7 +316,9 @@ end
 function Runner:commit(changes, state, event_time, xid)
   local items = {}
   for index, change in ipairs(changes) do
-    items[index] = { change[1].id, change[2], change[3], change[4] }
+    -- 5 and 6 are the marks of a thread; 7: the snapshot of a load alone may
+    -- have the change already
+    items[index] = { change[1].id, change[2], change[3], change[4], nil, nil, change[5] }
   end
   if self.sink:commit(items, state, event_time, xid) then
     errors.reconnect()
@@ -289,16 +349,14 @@ function Runner:replaced(source)
   self.sink:refill(source.id, 'replaced in the source')
 end
 
--- Rows of a table in the stream from before its current definition (a DDL
--- after the stored position): the driver skips them and the table is loaded
--- alone in a new session; a session that loaded it has newer rows than these
+-- Rows of a table in the stream from another definition than the current
+-- one (a DDL after the stored position, or after them while the stream
+-- lags): the driver skips them and the table is loaded alone in a new
+-- session, whose boundary covers them. Rows the snapshot of a load of this
+-- session has never come here: the driver skips them before
 function Runner:predates(source)
-  if source.loaded then
-    return
-  end
-  source.loaded = true
-  self:say('info', '%s: the stream has rows from before its definition', source.id)
-  self.sink:refill(source.id, 'the stream has rows from before its definition')
+  self:say('info', '%s: the stream has rows from another definition than the table', source.id)
+  self.sink:refill(source.id, 'the stream has rows from another definition than the table')
 end
 
 -- An unmapped table met in the stream: once a session the sink decides on its
@@ -377,6 +435,10 @@ function Runner:loop()
     if self.connection ~= nil then
       pcall(self.connection.close, self.connection)
       self.connection = nil
+    end
+    if self.spare ~= nil then
+      pcall(self.spare.close, self.spare)
+      self.spare = nil
     end
     -- stop() or a cancel from outside, e.g. Tarantool shutting down
     if self.stopping or not pcall(fiber.testcancel) then
