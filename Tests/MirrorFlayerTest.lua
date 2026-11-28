@@ -9,7 +9,7 @@
 --   purge   the position is purged from the binlog: error 1236, full reload
 --   late    a fresh instance started before its space exists
 --   discover unmapped databases and tables go to handlers.discover, map() at
---           run time and reconnect(tables), failed sessions to handlers.fail
+--           run time, unmap() and reconnect(tables), failed sessions to handlers.fail
 
 local ffi       = require('ffi')
 local fiber     = require('fiber')
@@ -774,8 +774,8 @@ end
 -- Unmapped tables go to handlers.discover: a database is asked about once and
 -- an ignored one never again, a table the handler maps and reconnects for
 -- arrives with the rows written before, a table it handles without mapping
--- is asked again after the reconnect; map() at run time with reconnect() of
--- an idle source
+-- is asked again after the reconnect; map() and unmap() at run time with
+-- reconnect() of an idle source
 local function discover()
   box.schema.space.create('GlobalLocations', { if_not_exists = true })
   box.space.GlobalLocations:create_index('ID', { if_not_exists = true, parts = { 1, 'unsigned' } })
@@ -861,9 +861,29 @@ local function discover()
   exec("INSERT INTO Registry.Gateways VALUES (9, 9, 'discovered')")
   caught_up(replica)
   ok(box.space.DiscoveredGateways:get({ 9, 9 }) ~= nil, 'the table mapped at run time streams')
+  -- unmap() at run time: the table is left from the next connection on and
+  -- comes to discover; mapped again, it is loaded alone with the rows of meanwhile
+  ok(not pcall(replica.unmap, replica, 'Registry', 'Nowhere'), 'unmap() refuses a table that is not mapped')
+  ok(not pcall(replica.unmap, replica, 'Registry', 'Gateways', 'Nowhere'), 'unmap() refuses a target the table does not have')
+  replica:unmap('Registry', 'Gateways', 'DiscoveredGateways')
+  replica:reconnect()
+  wait(function ()
+    return not replica.reconnecting and replica:stat().status == 'streaming'
+  end, 'a reconnect after unmap()', 10)
+  exec("INSERT INTO Registry.Gateways VALUES (10, 10, 'unmapped')")
+  caught_up(replica)
+  ok(box.space.DiscoveredGateways:get({ 10, 10 }) == nil, 'an unmapped table no longer streams')
+  ok(asked['Registry.Gateways'] == 1, 'an unmapped table comes to discover (%s)', tostring(asked['Registry.Gateways']))
+  replica:map('Registry', 'Gateways', 'DiscoveredGateways', { 'BMC', 'TPC', 'Comment' })
+  replica:reconnect({ 'Registry.Gateways' })
+  wait(function ()
+    return box.space.DiscoveredGateways:get({ 10, 10 }) ~= nil
+  end, 'Registry.Gateways mapped again', 10)
+  ok(replica:stat().fills == 3, 'mapped again, the table is loaded alone with the rows of meanwhile (%d fills)',
+    replica:stat().fills)
   ok(#failures == failed, 'a reconnect is not a failure (%d calls of fail, %d before)', #failures, failed)
   replica:stop()
-  exec('DROP DATABASE Fresh', 'DROP DATABASE Ignored', 'DELETE FROM Registry.Gateways WHERE BMC = 9')
+  exec('DROP DATABASE Fresh', 'DROP DATABASE Ignored', 'DELETE FROM Registry.Gateways WHERE BMC IN (9, 10)')
 end
 
 local phases = { load = load, resume = resume, purge = purge, late = late, discover = discover }

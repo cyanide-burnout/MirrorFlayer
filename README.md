@@ -97,6 +97,7 @@ replica:start()
 replica:stat()   -- status, host, position, lag, event time, tls, compressed, counters (transactions, rows, loads, fills, split, aborts), last error
 replica:reload() -- restart with a full load over the spaces
 replica:reload(true) -- the same, each space emptied right before its table is loaded
+replica:unmap('Registry', 'Users', 'GlobalProfiles') -- one target of the table, or all of them without the last argument
 replica:reconnect({ 'Registry.Users' }) -- a new session at once, Registry.Users loaded alone before the stream
 replica:stop()
 ```
@@ -146,6 +147,14 @@ Configuration is Lua only.
 `replica:map(database, table, target, columns)` — before `start()`, or on a
 running replicator, where it takes effect at the next connection
 (`replica:reconnect()`).
+
+`replica:unmap(database, table, target)` takes a mapping away: that target
+of the table, or all of its targets without `target`; a table or target that
+is not mapped is refused. The spaces keep their tuples. On a running
+replicator it takes effect at the next connection too; a table left without
+targets is then unmapped and comes to `handlers.discover`. A mapping is
+replaced with `unmap()` and `map()`, a table mapped again is loaded with
+`reconnect({ id })`.
 For PostgreSQL `database` is the schema; schema, table and column names are
 the ones of the catalogue, case-sensitive.
 Targets are looked up by the replication fiber, so `start()` may come before

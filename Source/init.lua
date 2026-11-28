@@ -14,6 +14,9 @@
 --   replica:map('Registry', 'Locations', 'GlobalLocations', { 'ID', 'Node', 'Kind', 'Link', 'Slot', 'Modified' })
 --   replica:start()
 --
+-- map() and unmap() work on a running replicator too, from the next
+-- connection on (reconnect()).
+--
 -- handlers, the second argument of new(), are functions of the application
 -- kept in TX, apart from the configuration, which stays plain data:
 --   discover(replica, database, table, columns)
@@ -166,9 +169,42 @@ function Replica:map(database, table_name, target, columns)
   if source == nil then
     source           = { id = id, database = database, table = table_name, specs = {} }
     self.sources[id] = source
+  end
+  -- A new table, or one unmap() took away before a session dropped it
+  if #source.specs == 0 then
     table.insert(self.order, source)
   end
   table.insert(source.specs, { target = target, columns = columns })
+  self.bound = false
+  return self
+end
+
+-- Takes a mapping away: the target of the table, or all of its targets
+-- without target; the spaces keep their tuples. On a running replicator it
+-- takes effect at the next connection (reconnect()); a table left without
+-- targets is unmapped then and may come to handlers.discover
+function Replica:unmap(database, table_name, target)
+  check(type(database) == 'string' and type(table_name) == 'string', 'database and table must be strings')
+  local id     = database .. '.' .. table_name
+  local source = self.sources[id]
+  check(source and #source.specs > 0, '%s is not mapped', id)
+  local kept = {}
+  for _, spec in ipairs(source.specs) do
+    if target ~= nil and spec.target ~= target then
+      table.insert(kept, spec)
+    end
+  end
+  check(#kept < #source.specs, '%s is not mapped to %s', id, tostring(target))
+  source.specs = kept
+  if #kept == 0 then
+    for index, item in ipairs(self.order) do
+      if item == source then
+        table.remove(self.order, index)
+        break
+      end
+    end
+    self.pending[id] = nil
+  end
   self.bound = false
   return self
 end
@@ -183,11 +219,16 @@ end
 -- for it with every session, so start() may be called before other code has
 -- made the spaces; a missing space is retried with the connection.
 -- A session starts: a reconnect() asked for is done, the targets are bound
--- again after map()
+-- again after map() and unmap(), tables left without targets are dropped
 function Replica:bind()
   self.reconnecting = false
   if self.bound then
     return
+  end
+  for id, source in pairs(self.sources) do
+    if #source.specs == 0 then
+      self.sources[id] = nil
+    end
   end
   for _, source in ipairs(self.order) do
     source.targets = {}
@@ -217,7 +258,7 @@ function Replica:unmapped(database, table_name, columns)
   local ignored, key = self.ignored.databases, database
   if table_name then
     ignored, key = self.ignored.tables, database .. '.' .. table_name
-    if self.sources[key] then
+    if self.sources[key] and #self.sources[key].specs > 0 then
       return true
     end
   else
@@ -593,7 +634,7 @@ function Replica:reconnect(tables)
   check(self.running, 'not started')
   check(tables == nil or type(tables) == 'table', 'tables must be an array of database.table ids')
   for _, id in ipairs(tables or {}) do
-    check(self.sources[id], '%s is not mapped', tostring(id))
+    check(self.sources[id] and #self.sources[id].specs > 0, '%s is not mapped', tostring(id))
   end
   for _, id in ipairs(tables or {}) do
     self.pending[id] = true

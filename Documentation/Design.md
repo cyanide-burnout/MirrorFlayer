@@ -66,8 +66,11 @@ MySQL). Tarantool 3.x (LuaJIT).
   before the stream (`fills`); the stream from the older position converges
   over it.
 * **Sessions.** Each session asks the sink for the mapped tables (`specs()`)
-  and binds the targets again after `map()`, so mappings added on a running
-  replicator, in TX or in a thread, take effect at the next connection.
+  and binds the targets again after `map()` or `unmap()`, so mappings changed
+  on a running replicator, in TX or in a thread, take effect at the next
+  connection. `unmap()` takes the specs away at once but leaves the table
+  with its bound targets until then: the running session still applies to
+  them; `bind()` drops tables left without specs.
   `reconnect()` sets a flag the sink returns from `commit`, `advance` and
   `heartbeat` (no extra call from a thread); the Runner then raises a failure
   of the kind `reconnect`, which the loop takes without the pause of `retry`,
