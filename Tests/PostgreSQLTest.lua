@@ -7,8 +7,10 @@
 --           table whose space was emptied is loaded alone
 --   purge   the slot is dropped while down: full reload
 --   late    a fresh instance started before its space exists
---   discover unmapped schemas and tables go to handlers.discover, map() at
---           run time, unmap() and reconnect(tables), failed sessions to handlers.fail
+--   discover unmapped schemas and tables go to handlers.discover, ALTER,
+--           RENAME and TRUNCATE of a mapped table to handlers.alter and
+--           truncate, map() at run time, unmap() and reconnect(tables),
+--           failed sessions to handlers.fail
 
 local ffi       = require('ffi')
 local fiber     = require('fiber')
@@ -669,20 +671,44 @@ local function discover()
     'DROP SCHEMA IF EXISTS "Fresh" CASCADE', 'DROP SCHEMA IF EXISTS "Ignored" CASCADE')
   local config = settings({ slot = 'mirrorflayer_discover', name = 'Discovery' })
   ok(not pcall(MirrorFlayer.new, config, { discovered = function () end }), 'new() refuses an unknown handler')
-  local asked, described, failures = {}, nil, {}
+  local asked, described, failures, altered, truncated = {}, nil, {}, {}, {}
   local replica = MirrorFlayer.new(config, {
     fail = function (replica, problem)
       table.insert(failures, problem)
     end,
+    alter = function (replica, database, table_name, columns, previous)
+      local key = database .. '.' .. table_name
+      table.insert(altered, { key = key, columns = columns, previous = previous })
+      if columns == nil then
+        replica:unmap(database, table_name)
+        replica:reconnect()
+      elseif key == 'Fresh.Items' then
+        local names = {}
+        for index, column in ipairs(columns) do
+          names[index] = column.name
+        end
+        replica:unmap('Fresh', 'Items')
+        replica:map('Fresh', 'Items', 'FreshItems', names)
+        replica:reconnect({ 'Fresh.Items' })
+      end
+      -- Fresh.Goods: a column added is left unmapped
+    end,
+    truncate = function (replica, database, table_name)
+      local key = database .. '.' .. table_name
+      truncated[key] = (truncated[key] or 0) + 1
+    end,
     discover = function (replica, database, table_name, columns)
       local key   = table_name and database .. '.' .. table_name or database
       asked[key] = (asked[key] or 0) + 1
-      if key == 'Fresh.Items' then
+      if key == 'Fresh.Items' and columns ~= nil then
         described = columns
         replica:map('Fresh', 'Items', 'FreshItems', { 'ID', 'Name' })
         replica:reconnect({ 'Fresh.Items' })
+      elseif key == 'Fresh.Goods' then
+        replica:map('Fresh', 'Goods', 'FreshItems', { 'ID', 'Extra' })
+        replica:reconnect({ 'Fresh.Goods' })
       end
-      return key == 'Fresh' or key == 'Fresh.Items' or key == 'Registry.Other'
+      return key == 'Fresh' or key == 'Fresh.Items' or key == 'Fresh.Goods' or key == 'Registry.Other'
     end
   })
   replica:map('Registry', 'Locations', 'GlobalLocations', { 'ID', 'Node', 'Kind', 'Link', 'Slot', 'Modified' })
@@ -757,11 +783,138 @@ local function discover()
   replica:map('Registry', 'Gateways', 'DiscoveredGateways', { 'BMC', 'TPC', 'Comment' })
   replica:reconnect({ 'Registry.Gateways' })
   wait(function ()
-    return box.space.DiscoveredGateways:get({ 10, 10 }) ~= nil
+    return box.space.DiscoveredGateways:get({ 10, 10 }) ~= nil and replica:stat().fills == 3
   end, 'Registry.Gateways mapped again', 10)
   ok(replica:stat().fills == 3, 'mapped again, the table is loaded alone with the rows of meanwhile (%d fills)',
     replica:stat().fills)
+  -- ALTER of a mapped table: a DDL that leaves its columns does not call alter;
+  -- an added column and a dropped mapped one go to alter, which maps the table
+  -- anew and reconnects: it is loaded alone with its new columns
+  local fills = replica:stat().fills
+  exec('CREATE TABLE "Ignored"."U" ("ID" INTEGER PRIMARY KEY)', [[UPDATE "Fresh"."Items" SET "Name" = 'uno' WHERE "ID" = 1]])
+  caught_up(replica)
+  ok(#altered == 0 and box.space.FreshItems:get(1)[2] == 'uno', 'a DDL that leaves the columns does not call alter (%d calls)',
+    #altered)
+  exec('ALTER TABLE "Fresh"."Items" ADD COLUMN "Extra" VARCHAR(20)', [[UPDATE "Fresh"."Items" SET "Extra" = 'x' WHERE "ID" = 1]])
+  wait(function ()
+    local tuple = box.space.FreshItems:get(1)
+    return tuple ~= nil and tuple[3] == 'x' and replica:stat().status == 'streaming'
+  end, 'Fresh.Items with the added column', 10)
+  local added = altered[1]
+  ok(#altered == 1 and added.key == 'Fresh.Items' and #added.previous == 2 and #added.columns == 3 and
+    added.columns[3].name == 'Extra' and added.columns[3].type == 'varchar' and added.previous[2].name == 'Name',
+    'alter gets the added column and the previous columns (%d calls)', #altered)
+  exec('ALTER TABLE "Fresh"."Items" DROP COLUMN "Name"', [[INSERT INTO "Fresh"."Items" ("ID", "Extra") VALUES (4, 'y')]])
+  wait(function ()
+    return box.space.FreshItems:get(4) ~= nil
+  end, 'Fresh.Items without the dropped column', 10)
+  local dropped = altered[2]
+  ok(#altered == 2 and dropped ~= nil and #dropped.columns == 2 and dropped.columns[2].name == 'Extra' and
+    #dropped.previous == 3, 'alter gets a dropped mapped column (%d calls)', #altered)
+  local tuple = box.space.FreshItems:get(1)
+  ok(#tuple == 2 and tuple[2] == 'x' and box.space.FreshItems:get(4)[2] == 'y',
+    'mapped anew, the table streams without the dropped column: %s', tostring(tuple))
+  ok(replica:stat().fills == fills + 2 and replica:stat().error == nil and replica:stat().status == 'streaming',
+    'loaded alone after each ALTER, the replicator runs (%d fills, %s, %s)', replica:stat().fills - fills,
+    tostring(replica:stat().error), tostring(replica:stat().status))
+  -- A mapped table renamed: the new name comes to discover, which maps it and
+  -- reconnects; the old one is gone at the next session, alter gets it with
+  -- nil columns and unmaps it, so the replicator does not stop on it
+  exec('ALTER TABLE "Fresh"."Items" RENAME TO "Goods"', [[INSERT INTO "Fresh"."Goods" VALUES (5, 'z')]])
+  wait(function ()
+    return box.space.FreshItems:get(5) ~= nil and replica:stat().status == 'streaming'
+  end, 'Fresh.Goods mapped after the rename', 10)
+  local gone = altered[3]
+  ok(asked['Fresh.Goods'] == 1 and #altered == 3 and gone.key == 'Fresh.Items' and gone.columns == nil and
+    #gone.previous == 2, 'a renamed table comes to discover, alter gets the old name with nil columns (%d calls)', #altered)
+  ok(replica:stat().fills == fills + 3 and replica:stat().error == nil and box.space.FreshItems:get(4)[2] == 'y',
+    'the renamed table is loaded alone under its new name (%d fills, %s)', replica:stat().fills - fills,
+    tostring(replica:stat().error))
+  -- TRUNCATE of a mapped table: handlers.truncate is told and the table is
+  -- loaded alone, without a full load, deleting what its space has beyond it
+  local loads = replica:stat().loads
+  exec('TRUNCATE "Fresh"."Goods"', [[INSERT INTO "Fresh"."Goods" VALUES (6, 'after')]])
+  wait(function ()
+    return box.space.FreshItems:get(1) == nil and box.space.FreshItems:get(6) ~= nil
+  end, 'Fresh.Goods loaded alone after TRUNCATE', 10)
+  ok(truncated['Fresh.Goods'] == 1 and box.space.FreshItems:count() == 1,
+    'handlers.truncate is told, the space keeps the rows after it only (%d rows)', box.space.FreshItems:count())
+  -- A mapped table replaced under its name with the same columns (the swap of
+  -- 1C): loaded alone, which deletes the rows of the old one; not an alter
+  local calls = #altered
+  exec(
+    'CREATE TABLE "Fresh"."New" (LIKE "Fresh"."Goods" INCLUDING ALL)',
+    'GRANT SELECT ON "Fresh"."New" TO replica',
+    [[INSERT INTO "Fresh"."New" VALUES (7, 'new')]],
+    'ALTER TABLE "Fresh"."Goods" RENAME TO "Old"',
+    'ALTER TABLE "Fresh"."New" RENAME TO "Goods"',
+    [[INSERT INTO "Fresh"."Goods" VALUES (8, 'newer')]])
+  wait(function ()
+    return box.space.FreshItems:get(6) == nil and box.space.FreshItems:get(8) ~= nil
+  end, 'Fresh.Goods loaded alone after it was replaced', 10)
+  ok(#altered == calls and box.space.FreshItems:count() == 2 and box.space.FreshItems:get(7) ~= nil,
+    'a table replaced under its name is loaded alone, not an alter (%d rows, %d calls)', box.space.FreshItems:count(),
+    #altered - calls)
   ok(#failures == failed, 'a reconnect is not a failure (%d calls of fail, %d before)', #failures, failed)
+  -- A table changed while the replicator was away: alter is told at the start,
+  -- the rows of the stream from before the DDL are skipped and the table is
+  -- loaded alone, without a full load
+  replica:stop()
+  exec(
+    [[INSERT INTO "Fresh"."Goods" VALUES (9, 'old')]],
+    'ALTER TABLE "Fresh"."Goods" ADD COLUMN "More" INTEGER',
+    [[INSERT INTO "Fresh"."Goods" VALUES (10, 'later', 1)]])
+  replica:start()
+  wait(function ()
+    return box.space.FreshItems:get(9) ~= nil and box.space.FreshItems:get(10) ~= nil and
+      replica:stat().status == 'streaming'
+  end, 'Fresh.Goods after a change while away', 10)
+  caught_up(replica)
+  local last = altered[#altered]
+  ok(#altered == calls + 1 and last.key == 'Fresh.Goods' and #last.columns == 3 and #last.previous == 2,
+    'alter is told about a change made while away (%d calls)', #altered - calls)
+  ok(replica:stat().loads == loads and replica:stat().error == nil and box.space.FreshItems:get(10)[2] == 'later',
+    'rows from before the DDL skipped, the table loaded alone without a full load (%d full loads, %s)',
+    replica:stat().loads - loads, tostring(replica:stat().error))
+  ok(truncated['Fresh.Goods'] == 1, 'nothing else is a truncate (%d)', truncated['Fresh.Goods'])
+  -- A table swapped under its name while the replicator was away, with no
+  -- change after it (the DDL in the binlog, the OID of PostgreSQL): loaded
+  -- alone at the start, not an alter
+  calls = #altered
+  replica:stop()
+  exec(
+    'CREATE TABLE "Fresh"."Next" (LIKE "Fresh"."Goods" INCLUDING ALL)',
+    'GRANT SELECT ON "Fresh"."Next" TO replica',
+    [[INSERT INTO "Fresh"."Next" VALUES (11, 'next', 2)]],
+    'ALTER TABLE "Fresh"."Goods" RENAME TO "Gone"',
+    'ALTER TABLE "Fresh"."Next" RENAME TO "Goods"')
+  replica:start()
+  wait(function ()
+    return box.space.FreshItems:get(11) ~= nil and box.space.FreshItems:get(10) == nil and
+      replica:stat().status == 'streaming'
+  end, 'Fresh.Goods swapped while away', 10)
+  caught_up(replica)
+  ok(#altered == calls and box.space.FreshItems:count() == 1 and replica:stat().loads == loads,
+    'a table swapped while away is loaded alone (%d rows, %d calls of alter, %d full loads)',
+    box.space.FreshItems:count(), #altered - calls, replica:stat().loads - loads)
+  -- The tables to be loaded alone are kept with the position: one a process
+  -- left there when it stopped before loading it is loaded at the next start
+  replica:stop()
+  local positions = replica.positions
+  local kept      = positions.space:get(positions.key)
+  ok(kept[5] == nil, 'nothing is kept to load alone once the loads are done (%s)', tostring(kept[5]))
+  ok(type(kept[6]) == 'table' and type(kept[6]['Fresh.Goods']) == 'number',
+    'the OID of a mapped table is kept with the position (%s)', tostring(kept[6]))
+  positions.space:update(positions.key, { { '=', 5, { ['Fresh.Goods'] = 'left by a stopped process' } } })
+  local before = replica:stat().fills
+  replica:start()
+  wait(function ()
+    return replica:stat().fills == before + 1 and replica:stat().status == 'streaming'
+  end, 'a table kept with the position loaded alone at the start', 10)
+  kept = positions.space:get(positions.key)
+  ok(kept[5] == nil and replica:stat().loads == loads,
+    'a table kept to load alone is loaded at the start, then left (%s, %d full loads)', tostring(kept[5]),
+    replica:stat().loads - loads)
   replica:stop()
   exec("SELECT pg_drop_replication_slot('mirrorflayer_discover')", 'DROP SCHEMA "Fresh" CASCADE',
     'DROP SCHEMA "Ignored" CASCADE', 'DELETE FROM "Registry"."Gateways" WHERE "BMC" IN (9, 10)')

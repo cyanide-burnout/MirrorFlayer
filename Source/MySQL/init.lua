@@ -13,7 +13,10 @@
 --                                     handler:started(), handler:commit(changes,
 --                                     position, event_time), handler:heartbeat(),
 --                                     handler:refresh(source), handler:unmapped(
---                                     database, table) for a table not mapped
+--                                     database, table) for a table not mapped,
+--                                     handler:truncated(source), handler:replaced(
+--                                     source) after DDL, handler:predates(source)
+--                                     for rows older than its definition
 --   session:close()
 -- A change is { source, operation, old, new }; operation is 'insert',
 -- 'update' or 'delete', old and new are rows in the order of source.columns.
@@ -119,7 +122,8 @@ function Session:close()
 end
 
 -- Reads the columns of the source tables from information_schema in one round
--- trip (with the checks of MariaDB), { [source] = columns }
+-- trip (with the checks of MariaDB), { [source] = columns }; a table that
+-- does not exist or is not visible has none
 function Session:describe(sources)
   local connection = self.connection
   local schemas, tables = {}, {}
@@ -165,9 +169,6 @@ function Session:describe(sources)
   for _, source in ipairs(sources) do
     local key = source.database .. '\0' .. source.table
     result[source] = described[key] or described[string.lower(key)]
-    if not result[source] then
-      error(failure(string.format('table %s does not exist or is not visible', source.id)), 0)
-    end
   end
   return result
 end
@@ -211,17 +212,132 @@ local function statement(text)
   return string.upper(string.match(text, '^%s*(.-)%s*;?%s*$'))
 end
 
-function Session:truncates(text)
-  local upper = statement(text)
-  if string.match(upper, '^TRUNCATE') == nil then
-    return false
-  end
-  for _, source in pairs(self.sources) do
-    if string.find(upper, string.upper(source.table), 1, true) ~= nil then
-      return true
+-- Words of DDL around the names of tables in the statements below
+local KEYWORDS = { TABLE = true, TABLES = true, IF = true, EXISTS = true, TO = true, AS = true, RESTRICT = true,
+  CASCADE = true, WAIT = true, NOWAIT = true, FORCE = true }
+
+-- An identifier at position, spaces before it allowed: quoted with
+-- backticks (a doubled one is a backtick of the name) or bare; its name, the
+-- position after it and whether it was quoted, or nil
+local function identifier(text, position)
+  local start = string.match(text, '^%s*()`', position)
+  if start ~= nil then
+    local index, parts = start + 1, {}
+    while true do
+      local stop = string.find(text, '`', index, true)
+      if stop == nil then
+        return nil
+      end
+      table.insert(parts, string.sub(text, index, stop - 1))
+      if string.sub(text, stop + 1, stop + 1) ~= '`' then
+        return table.concat(parts, '`'), stop + 1, true
+      end
+      index = stop + 2
     end
   end
-  return false
+  local _, stop, word = string.find(text, '^%s*([%w_$]+)', position)
+  if word ~= nil then
+    return word, stop + 1, false
+  end
+  return nil
+end
+
+-- The qualified names of tables in text (upper case, comments taken out) as
+-- { database, table }, database nil when not given; with first only the first
+local function names(text, first)
+  local result   = {}
+  local position = 1
+  while true do
+    local name, after, quoted = identifier(text, position)
+    if name == nil then
+      local _, stop = string.find(text, '^%s*[^%w_$`]+', position)
+      if stop == nil then
+        return result
+      end
+      position = stop + 1
+    else
+      position = after
+      local second, finish
+      if string.sub(text, position, position) == '.' then
+        second, finish = identifier(text, position + 1)
+      end
+      if second ~= nil then
+        position = finish
+        table.insert(result, { name, second })
+      elseif quoted or (not KEYWORDS[name] and not string.match(name, '^%d+$')) then
+        table.insert(result, { nil, name })
+      end
+      if first and #result > 0 then
+        return result
+      end
+    end
+  end
+end
+
+-- What a DDL statement does to tables: 'truncate' or 'replace' (dropped,
+-- renamed either way, made anew), with the qualified names of the tables; a
+-- database dropped is { database } for all of its tables
+local function ddl(text)
+  text = string.gsub(text, '/%*.-%*/', ' ')
+  local rest = string.match(text, '^DROP%s+DATABASE%s+(.*)$') or string.match(text, '^DROP%s+SCHEMA%s+(.*)$')
+  if rest then
+    local list = names(rest, true)
+    return 'replace', list[1] and { { list[1][2] } } or {}
+  end
+  rest = string.match(text, '^TRUNCATE%s+(.*)$')
+  if rest then
+    return 'truncate', names(rest, true)
+  end
+  rest = string.match(text, '^DROP%s+TABLES?%s+(.*)$')
+  if rest then
+    return 'replace', names(rest)
+  end
+  rest = string.match(text, '^RENAME%s+TABLES?%s+(.*)$')
+  if rest then
+    return 'replace', names(rest)
+  end
+  rest = string.match(text, '^CREATE%s+OR%s+REPLACE%s+TABLE%s+(.*)$')
+  if rest then
+    return 'replace', names(rest, true)
+  end
+  rest = string.match(text, '^ALTER%s+.-TABLE%s+(.*)$')
+  if rest then
+    local list  = names(rest, true)
+    local after = string.match(rest, '%sRENAME%s+(.*)$')
+    local word  = after and string.match(after, '^([%w_]+)')
+    if after and word ~= 'COLUMN' and word ~= 'INDEX' and word ~= 'KEY' and word ~= 'CONSTRAINT' then
+      for _, item in ipairs(names(after, true)) do
+        table.insert(list, item)
+      end
+      return 'replace', list
+    end
+  end
+  return nil
+end
+
+-- Tells the handler of the mapped tables a DDL statement truncates or
+-- replaces; schema is the default database of the statement
+function Session:changes(text, schema)
+  local kind, list = ddl(text)
+  if kind == nil then
+    return
+  end
+  local told = {}
+  for _, item in ipairs(list) do
+    local database = string.upper(item[1] or schema)
+    local name     = item[2] and string.upper(item[2])
+    for _, source in pairs(self.sources) do
+      if not told[source] and string.upper(source.database) == database and
+          (name == nil or string.upper(source.table) == name) then
+        told[source] = true
+        if kind == 'truncate' then
+          self.handler:truncated(source)
+        else
+          self.handler:replaced(source)
+        end
+      end
+    end
+  end
 end
 
 -- Hands a finished transaction to the engine with its position; xid tells
@@ -310,8 +426,11 @@ function Session:event(packet, inside)
       self.handler:refresh(source)
     end
     if #map.types ~= #source.columns then
-      -- The binlog predates the current table definition
-      errors.reload('%s: binlog has %d columns, table has %d; reloading', source.id, #map.types, #source.columns)
+      -- The binlog predates the current table definition: its rows are
+      -- skipped, the table is loaded alone
+      self.handler:predates(source)
+      self.maps[map.id] = false
+      return
     end
     map.source        = source
     self.maps[map.id] = map
@@ -381,13 +500,13 @@ function Session:event(packet, inside)
       self:commit(header)
       return
     end
+    -- DDL that truncates or replaces tables, CREATE OR REPLACE ... SELECT of
+    -- MariaDB inside a transaction with its rows too
+    self:changes(text, query.schema)
     if self.transaction ~= nil and self.transaction.standalone then
       -- DDL and other statements outside transactions
       for _, source in pairs(self.sources) do
         source.stale = true
-      end
-      if self:truncates(query.query) then
-        errors.reload('mapped table truncated, reloading')
       end
       self:commit(header)
     end

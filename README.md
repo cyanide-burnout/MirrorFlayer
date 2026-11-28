@@ -39,7 +39,12 @@ Requires Tarantool 3.x and
   `MINIMAL`, `NOBLOB`, `FULL_NODUP` of MariaDB) and the partial JSON updates
   of MySQL (`binlog_row_value_options=PARTIAL_JSON`) are read: a column a row
   image lacks keeps the value the target space has, a JSON diff is applied to
-  the old document; a function target gets `NULL` for what it cannot know;
+  the old document; a function target gets `NULL` for what it cannot know.
+  A JSON diff whose old document the image lacks (`MINIMAL`, `NOBLOB`) is
+  applied to the stored one and is not idempotent: where the stream repeats
+  what a load already has (after a table loaded alone, a full load, a split
+  transaction repeated after a crash) it is applied twice. `PARTIAL_JSON`
+  wants `binlog_row_image=FULL`, whose before image carries the document;
 * or PostgreSQL 12 or later with `wal_level=logical`, free replication slots
   and WAL senders, and a publication of the mapped tables.
 
@@ -159,7 +164,8 @@ For PostgreSQL `database` is the schema; schema, table and column names are
 the ones of the catalogue, case-sensitive.
 Targets are looked up by the replication fiber, so `start()` may come before
 the spaces are made; a missing space is retried with the connection, other
-mapping errors stop the replicator (`stat().error`).
+mapping errors stop the replicator (`stat().error`); so does a mapped column
+dropped from the source, unless `handlers.alter` maps the table anew.
 
 * `target` is a space name, or a function `function(operation, old, new)`.
 * `columns` are the source column names in tuple order. Without them the field
@@ -173,7 +179,10 @@ mapping errors stop the replicator (`stat().error`).
   the spaces, which never go empty: rows gone from the source are deleted
   afterwards. `replica:reload(true)` empties the spaces of each table
   (`truncate`, which fires no `on_replace` triggers) right before it is
-  loaded.
+  loaded. The stored position goes when a full load begins and comes back
+  when it is done, so a load cut short (the process stopped) is done again
+  from the start. Tables to be loaded alone are kept with the position too:
+  a process that stops before loading them loads them at the next start.
 * Spaces are written with ordinary `replace`/`delete`, so `on_replace`
   triggers keep working. A full load writes only rows that differ from the
   stored tuples, at most `batch` per transaction, and yields after each, so
@@ -212,6 +221,11 @@ local replica = MirrorFlayer.new(json.decode(settings), {
     end
     return true                     -- handled
   end,
+  alter = function (replica, database, table, columns, previous)
+    replica:unmap(database, table)  -- map it anew with its new columns
+    replica:map(database, table, function (operation, old, new) ... end, names(columns))
+    replica:reconnect({ database .. '.' .. table })
+  end,
   fail = function (replica, problem)
     alarm(problem.host, problem.message) -- the connection is lost, the server refused...
   end
@@ -239,6 +253,50 @@ schema in PostgreSQL).
 may yield, but the stream waits for it. `map()` and `reconnect()` may be
 called right there, both only record; work with the network belongs in a
 fiber of its own.
+
+`alter(replica, database, table, columns, previous)` is called when the
+columns of a mapped table change (`ALTER TABLE`), with the new and the
+previous ones as `{ name, type }`: in the stream with the first change of the
+table after the DDL, or at the start of a session when it changed while the
+replicator was away. `columns` is `nil` when the table is gone (dropped,
+renamed, moved to another schema), found when a session starts: MySQL and
+MariaDB start one right after the `DROP` or `RENAME`, PostgreSQL, which has
+no DDL in its stream, at the next one. Without a reconnect from `alter` the
+session fails on it (`'table ... does not exist'`) and the next one tries
+again. A renamed table comes to `discover` under its new name with its first
+change; in PostgreSQL mapping it there and reconnecting brings the old name
+to `alter`. A DDL that leaves the columns as they were, or changes only a
+length (`VARCHAR(20)` to `VARCHAR(40)`), does not call it; neither
+does the first description after `new()`, which has nothing to compare with.
+`reconnect()` from `alter` ends the session as soon as the tables described
+together with that one are done (each changed one goes to `alter`, so many
+tables changed while the replicator was away cost one reconnect), before the
+targets are bound to the new columns: the change of the stream is applied in
+the next session, which binds the targets `unmap()` and `map()` left and loads
+the listed tables alone. Without it the targets are bound as they are: an
+added column is not mapped, a mapped column that is gone stops the
+replicator, as without the handler. It runs like `discover`.
+
+`truncate(replica, database, table)` is called when a mapped table is
+truncated in the source, at the transaction of the `TRUNCATE`. Either way,
+with the handler or without it, the table is loaded alone in a new session
+after that transaction, not everything: function targets get `'reset'` and
+then `'insert'` for every row, spaces lose what the table no longer has,
+with their triggers; they are never emptied. It may be called again for a
+transaction repeated after a failed session.
+
+The same load alone, without a handler, follows when a mapped table is
+replaced under its name (`DROP TABLE`, `RENAME TABLE`, `CREATE OR REPLACE
+TABLE`, `ALTER TABLE ... RENAME`, `DROP DATABASE` of MySQL and MariaDB; in
+PostgreSQL a table with another OID under the name, met with its first change
+or at the start of a session): the rows of the old table are gone without
+deletes in the stream. The new session describes
+the table again: other columns go to `alter`, a table that is gone goes to
+`alter` with `nil`, which in MySQL comes right after the `DROP` or `RENAME`.
+It also follows rows of the stream older than the definition of their table,
+when a DDL came after the stored position (made while the replicator was
+away): they are skipped, the table is loaded alone. None of these is a full
+load any longer.
 
 `fail(replica, problem)` is called for every failed session: a connection
 lost or refused, an error of the server, a stream that ended. `problem` is
@@ -367,7 +425,7 @@ primary key by default): the primary key of a target space has to be among
 its columns, or the table needs `REPLICA IDENTITY FULL`; a function target
 gets the other old values as `NULL`. A TOAST value an update did not touch
 is not sent: the target keeps the one it has. `TRUNCATE` of a mapped table
-means a full load.
+loads it alone (see *Handlers*).
 
 PostgreSQL 14 and later streams a transaction larger than
 `logical_decoding_work_mem` while it runs (`streaming 'on'` of pgoutput 2):
@@ -477,7 +535,16 @@ without GTIDs (the position is a binlog file and offset).
    handler with `reconnect()` arrives with the rows written before, a table
    handled without a mapping is asked about again after the reconnect, an
    ignored one is not; `map()` at run time with `reconnect()` of an idle
-   source.
+   source; `unmap()` at run time, the table comes to `discover` and is loaded
+   alone when mapped again; `handlers.alter` for a column added and a mapped
+   column dropped, the table mapped anew and loaded alone, not for a DDL that
+   leaves the columns; a renamed table to `discover` under its new name and to
+   `alter` with `nil` columns under the old one; `TRUNCATE` to
+   `handlers.truncate` and a load alone; a table swapped under its name with
+   the same columns loaded alone, not an alter; a change made while the
+   replicator was stopped: `alter` at the start, rows from before the DDL
+   skipped, the table loaded alone, no full load; `handlers.fail` for a host
+   that is not there.
 
 `Tests/RemoteTest.sh host` copies the tree to a Docker host over ssh and
 runs the test there with the same variables:

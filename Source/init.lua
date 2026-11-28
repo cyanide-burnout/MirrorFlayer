@@ -24,6 +24,16 @@
 --                       stream; true: the application handles it (map() and
 --                       reconnect(), asked again after a reconnect while it is
 --                       not mapped), anything else ignores it until stop()
+--   alter(replica, database, table, columns, previous)
+--                       the columns of a mapped table changed (columns nil:
+--                       it is gone): in the stream with its first change after
+--                       the DDL, or at the start of a session; reconnect()
+--                       from it ends the session before the targets are
+--                       bound, the next one binds what map() and unmap()
+--                       left; without it the targets are bound as they are
+--   truncate(replica, database, table)
+--                       a mapped table was truncated in the source; it is
+--                       loaded alone in a new session either way
 --   fail(replica, problem)
 --                       a session failed: problem is { message, code, host,
 --                       port, fatal, reload }; fatal: the replicator stopped,
@@ -34,6 +44,7 @@ local clock = require('clock')
 local log   = require('log')
 
 local store  = require('MirrorFlayer.Store')
+local errors = require('MirrorFlayer.Failure')
 local Runner = require('MirrorFlayer.Runner')
 
 local DRIVERS = Runner.DRIVERS
@@ -56,7 +67,7 @@ local DEFAULTS = {
 }
 
 -- Handlers new() takes
-local HANDLERS = { discover = true, fail = true }
+local HANDLERS = { discover = true, alter = true, truncate = true, fail = true }
 
 local Replica   = {}
 Replica.__index = Replica
@@ -237,6 +248,22 @@ function Replica:bind()
     end
   end
   self.positions = store.position(self.config.position, self.config.key, self.config.name, self.config.type)
+  -- What the position keeps for the tables, once after start(): the tables
+  -- to be loaded alone when the process stopped, their identities
+  if not self.restored then
+    local pending, identities = self.positions:tables()
+    for id, reason in pairs(pending) do
+      if self.sources[id] and #self.sources[id].specs > 0 then
+        self.pending[id] = self.pending[id] or reason
+      end
+    end
+    for id, identity in pairs(identities) do
+      if self.sources[id] and self.sources[id].identity == nil then
+        self.sources[id].identity = identity
+      end
+    end
+    self.restored = true
+  end
   self.bound     = true
 end
 
@@ -295,17 +322,124 @@ function Replica:failed(problem)
   end
 end
 
--- Binds the targets of a table to its columns
-function Replica:columns(id, columns)
-  local source = self.sources[id]
+-- Columns as the handlers get them: { name, type }
+local function shape(columns)
+  local result = {}
+  for index, column in ipairs(columns) do
+    result[index] = { name = column.name, type = column.type }
+  end
+  return result
+end
+
+local function same(left, right)
+  if #left ~= #right then
+    return false
+  end
+  for index, column in ipairs(left) do
+    if column.name ~= right[index].name or column.type ~= right[index].type then
+      return false
+    end
+  end
+  return true
+end
+
+-- Binds the targets of a table to its columns, nil when the table is gone
+-- (dropped, renamed). Columns that differ from the ones it had before go to
+-- handlers.alter first; when it asks to reconnect, nothing is bound and true
+-- tells the Runner to end the session once the others are described: the
+-- next one binds the targets the handler mapped, so a column the old targets
+-- lack or a table that is gone does not hold the replicator. An identity of
+-- the driver (the OID of PostgreSQL) that changed since is a table made anew
+-- under the name, even with no change after it: it is loaded alone, in this
+-- session when it starts, in a new one from the stream
+function Replica:columns(id, columns, identity)
+  local source   = self.sources[id]
+  local previous = source.columns
+  if identity ~= nil then
+    if source.identity ~= nil and source.identity ~= identity then
+      self.pending[id] = self.pending[id] or 'replaced in the source'
+    end
+    if source.identity ~= identity then
+      source.identity = identity
+      self.identified = true
+    end
+  end
+  if previous ~= nil and self.handlers.alter ~= nil and (columns == nil or not same(previous, columns)) then
+    local status, result = pcall(self.handlers.alter, self, source.database, source.table,
+      columns and shape(columns), shape(previous))
+    if not status then
+      self:say('error', 'handlers.alter for %s: %s', id, tostring(result))
+    end
+    if columns ~= nil then
+      source.columns = columns
+    end
+    if self.reconnecting then
+      return true
+    end
+  end
+  if columns == nil then
+    error(errors.failure(string.format('table %s does not exist or is not visible', id)), 0)
+  end
+  source.columns = columns
   for _, target in ipairs(source.targets) do
     target:bind(columns)
   end
-  source.columns = columns
 end
 
 function Replica:position()
+  self:remember()
   return self.positions:get()
+end
+
+-- Stores the position with the tables to be loaded alone, so a process that
+-- stops before it loads them does not lose them
+function Replica:store(state, time)
+  self.positions:put(state, time, self.pending)
+end
+
+-- Stores the identities of the tables when they changed; it waits for the
+-- first position when there is none yet
+function Replica:remember()
+  if not self.identified then
+    return
+  end
+  local identities = {}
+  for id, source in pairs(self.sources) do
+    if source.identity ~= nil then
+      identities[id] = source.identity
+    end
+  end
+  if self.positions:keep(self.pending, identities) then
+    self.identified = false
+  end
+end
+
+-- A full load begins: the stored position goes until loaded() stores the
+-- new one, so a load cut short is done again from the start
+function Replica:forget()
+  store.transaction(function ()
+    self.positions:forget()
+  end)
+end
+
+-- A table to be loaded alone in a new session, after the current transaction
+function Replica:refill(id, reason)
+  self.pending[id]  = reason
+  self.reconnecting = true
+end
+
+-- A mapped table truncated in the source: handlers.truncate, then it is
+-- loaded alone
+function Replica:truncated(id)
+  local source  = self.sources[id]
+  local handler = self.handlers.truncate
+  if handler and source then
+    local status, result = pcall(handler, self, source.database, source.table)
+    if not status then
+      self:say('error', 'handlers.truncate for %s: %s', id, tostring(result))
+    end
+  end
+  self:refill(id, 'truncated in the source')
 end
 
 function Replica:flags()
@@ -320,7 +454,7 @@ end
 -- for it, or it has spaces among its targets and all of them are empty
 function Replica:needs(id)
   if self.pending[id] then
-    return 'asked for by reconnect()'
+    return self.pending[id]
   end
   local spaces = 0
   for _, target in ipairs(self.sources[id].targets) do
@@ -364,18 +498,21 @@ function Replica:load_finish(id)
 end
 
 function Replica:loaded(state)
+  self.pending = {}
   store.transaction(function ()
-    self.positions:put(state, clock.time())
+    self:store(state, clock.time())
   end)
+  self:remember()
   self.stats.loads    = self.stats.loads + 1
   self.stats.position = state
   self.reload_needed  = false
   self.flush_needed   = false
-  self.pending        = {}
 end
 
+-- A table loaded alone leaves the tables kept with the position
 function Replica:filled(id)
   self.pending[id] = nil
+  self.positions:keep(self.pending)
   self.stats.fills = self.stats.fills + 1
 end
 
@@ -413,7 +550,7 @@ function Replica:flush()
     return
   end
   store.transaction(function ()
-    self.positions:put(self.stats.position, self.stats.event_time or 0)
+    self:store(self.stats.position, self.stats.event_time or 0)
   end)
   self.dirty  = false
   self.stored = clock.time()
@@ -432,7 +569,7 @@ end
 function Replica:advance(state)
   self.stats.position = state
   self.dirty          = true
-  if clock.time() - (self.stored or 0) >= 1 then
+  if self.reconnecting or clock.time() - (self.stored or 0) >= 1 then
     self:flush()
   end
   return self.reconnecting
@@ -456,7 +593,7 @@ function Replica:prepare(xid, events, state, event_time)
   stats.event_time = event_time
   store.transaction(function ()
     waiting:put(xid, events)
-    self.positions:put(state, event_time)
+    self:store(state, event_time)
   end)
   self.dirty         = false
   self.stored        = clock.time()
@@ -478,7 +615,9 @@ end
 -- Applies a finished source transaction with its position in one box
 -- transaction; when a trigger of a target yields, statement by statement and
 -- the position last (counted in split). Transactions without changes only
--- move the position, which is written at most once a second. A change is
+-- move the position, which is written at most once a second, and at once
+-- when reconnect() ends the session, so it does not start before a DDL it
+-- has passed. A change is
 -- { table id, operation, old, new }
 function Replica:commit(changes, state, event_time, xid)
   local stats      = self.stats
@@ -486,7 +625,7 @@ function Replica:commit(changes, state, event_time, xid)
   stats.event_time = event_time
   if #changes == 0 and xid == nil then
     self.dirty = true
-    if clock.time() - (self.stored or 0) >= 1 then
+    if self.reconnecting or clock.time() - (self.stored or 0) >= 1 then
       self:flush()
     end
     return self.reconnecting
@@ -501,7 +640,7 @@ function Replica:commit(changes, state, event_time, xid)
   local atomic  = store.apply(statements, function (item)
     item[1]:apply(item[2], item[3], item[4])
   end, function ()
-    self.positions:put(state, event_time)
+    self:store(state, event_time)
     if waiting ~= nil then
       waiting:delete(xid)
     end
@@ -574,6 +713,7 @@ function Replica:start()
     check(problem == nil, '%s', problem)
   end
   self.bound        = false
+  self.restored     = false
   self.loaders      = {}
   self.pending      = {}
   self.ignored      = { databases = {}, tables = {} }
@@ -637,7 +777,7 @@ function Replica:reconnect(tables)
     check(self.sources[id] and #self.sources[id].specs > 0, '%s is not mapped', tostring(id))
   end
   for _, id in ipairs(tables or {}) do
-    self.pending[id] = true
+    self.pending[id] = 'asked for by reconnect()'
   end
   self.reconnecting = true
   return self

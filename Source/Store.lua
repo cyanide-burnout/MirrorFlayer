@@ -109,20 +109,28 @@ local function same(left, right)
   return true
 end
 
--- Fields a change did not send take the values of the stored tuple, or
--- NULL when there is none (function targets get NULL); a patch is applied to
--- the stored value
+-- Fields a change did not send take the values of the old row when it has
+-- them (FULL_NODUP of MariaDB), otherwise of the stored tuple, or NULL when
+-- there is none (function targets get NULL), so a change that comes again
+-- over a newer load gives the same row. A patch comes only when the old row
+-- lacks the value (the driver applies it to the old one otherwise) and is
+-- applied to the stored value, which does not repeat safely
 function Target:complete(after, before)
   local stored
   for index = 1, #after do
     local field = after[index]
     if rawequal(field, UNCHANGED) or convert.patched(field) then
-      if stored == nil and self.space ~= nil then
-        stored = self.space:get(self:keyof(before or after)) or false
-      end
       local value
-      if stored then
-        value = stored[index]
+      local old = before ~= nil and before[index] or nil
+      if old ~= nil and not rawequal(old, UNCHANGED) then
+        value = old
+      else
+        if stored == nil and self.space ~= nil then
+          stored = self.space:get(self:keyof(before or after)) or false
+        end
+        if stored then
+          value = stored[index]
+        end
       end
       if value == nil then
         value = NULL
@@ -367,9 +375,12 @@ local NUMERIC = { unsigned = true, integer = true, number = true }
 
 -- Opens the position space, created when missing with a key of the type of
 -- key. key is a stable number or string of this replicator, the replica server
--- id or the slot by default; the tuple is { key, position, event_time, kind },
--- kind the type of the source ('mysql', 'postgresql'), so a position of
--- another kind under the same key is not taken for its own.
+-- id or the slot by default; the tuple is { key, position, event_time, kind,
+-- pending, identities }, kind the type of the source ('mysql', 'postgresql'),
+-- so a position of another kind under the same key is not taken for its own;
+-- pending { id = reason } the tables to be loaded alone, stored with the
+-- position that passed what asks for it, identities { id = identity } of the
+-- tables as the driver gives them (the OID of PostgreSQL).
 local function position(space_name, key, name, kind)
   local space = box.space[space_name]
   if space == nil then
@@ -403,9 +414,54 @@ function Position:get()
   return tuple[2]
 end
 
--- Stores the position; call inside the transaction of the applied changes
-function Position:put(state, time)
-  self.space:replace({ self.key, state, time or 0, self.kind })
+local function map(value)
+  return value ~= nil and next(value) ~= nil and value or NULL
+end
+
+-- Stores the position with the tables to be loaded alone; call inside the
+-- transaction of the applied changes. The identities stay
+-- Takes the position away before a full load replaces what it stands for (a
+-- slot of PostgreSQL made anew), so a process that stops during the load
+-- loads everything again instead of streaming from it; the identities stay
+function Position:forget()
+  local tuple = self.space:get(self.key)
+  if tuple ~= nil and (type(tuple[4]) ~= 'string' or tuple[4] == self.kind) then
+    self.space:replace({ self.key, NULL, 0, self.kind, NULL, tuple[6] or NULL })
+  end
+end
+
+function Position:put(state, time, pending)
+  local stored = self.space:get(self.key)
+  self.space:replace({ self.key, state, time or 0, self.kind, map(pending), stored and stored[6] or NULL })
+end
+
+-- The tables kept with the position: pending and identities, empty without
+-- them or with a position of another kind
+function Position:tables()
+  local tuple = self.space:get(self.key)
+  if tuple == nil or (type(tuple[4]) == 'string' and tuple[4] ~= self.kind) then
+    return {}, {}
+  end
+  return type(tuple[5]) == 'table' and tuple[5] or {}, type(tuple[6]) == 'table' and tuple[6] or {}
+end
+
+-- Stores the tables to be loaded alone, and the identities unless nil,
+-- without moving the position; false when there is no position of this
+-- kind to keep them with
+function Position:keep(pending, identities)
+  local tuple = self.space:get(self.key)
+  if tuple == nil or type(tuple[2]) ~= 'string' or (type(tuple[4]) == 'string' and tuple[4] ~= self.kind) then
+    return false
+  end
+  local fields = { tuple[1], tuple[2], tuple[3], self.kind, map(pending), tuple[6] }
+  if identities ~= nil then
+    fields[6] = map(identities)
+  end
+  if fields[6] == nil then
+    fields[6] = NULL
+  end
+  self.space:replace(fields)
+  return true
 end
 
 -- Prepared XA transactions of the source: { key, xid, events } in a space of

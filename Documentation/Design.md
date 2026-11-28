@@ -21,8 +21,7 @@ Usage and values are in the [README](../README.md).
   continuing from its position skips the transaction it may have been applying
   when it stopped. `resetReplication()` of Registry truncates the space, which
   makes the next start do a full load.
-* **Full load** (first start, error 1236, `TRUNCATE` of a mapped table, a table
-  map that does not match the table definition): the GTID state
+* **Full load** (first start, error 1236, `reload()`): the GTID state
   (`@@gtid_binlog_pos`, `@@gtid_executed` on MySQL) is read first, then all tables are selected with
   one `COM_QUERY`, a `SELECT` of each separated with `;` (`CLIENT_MULTI_STATEMENTS`), one round
   trip for the load, and their results streamed one after another; rows are written over the space
@@ -30,7 +29,12 @@ Usage and values are in the [README](../README.md).
   so spaces never go empty. The server waits meanwhile with the next result (`net_write_timeout`,
   60 s by default, against seconds of deleting). Changes made during the load come again from the
   binlog; applying is idempotent (`INSERT` → `replace`, `DELETE` of a missing
-  row does nothing), so the overlap is safe.
+  row does nothing), so the overlap is safe; a JSON diff without its old
+  document in the image is the exception (see *Row images and partial JSON*).
+  The stored position is taken away (`forget()`) before the load begins, the
+  PostgreSQL slot is made anew: a process that stops during the load starts
+  with a full load again rather than streaming from a position that no longer
+  stands for the spaces or a slot that is not the one it belonged to.
 * **Errors.** 1236 (the position is no longer in the binlog) → full load.
   Network and server errors → reconnect to the next host after `retry`
   seconds. A row image that is not FULL (`binlog_row_image` must be `FULL`),
@@ -87,6 +91,49 @@ MySQL). Tarantool 3.x (LuaJIT).
   rows are applied at the commit. Its answers live in the replicator: an
   ignored database or table is never asked about again until `stop()`, a
   handled one again in the next session while it is not mapped.
+* **Alter.** The replicator keeps the columns of each mapped table from its
+  last description. `sink:columns()` compares the new ones (names and types
+  in order) and calls `handlers.alter` before it binds the targets, so it
+  sees both the DDL in the stream (`refresh` after a `TABLE_MAP` or a
+  `Relation` that differs) and a change made while the replicator was away
+  (the description at the start of a session). When the handler asks to
+  reconnect, `columns()` binds nothing and returns true; the Runner describes
+  the other tables of the same query (each changed one goes to `alter`) and
+  then raises the failure `reconnect`: one reconnect for many tables changed
+  at once. The transaction in flight is not committed and comes again from
+  the stored position, and the next session binds the targets the handler
+  mapped, so a mapped column that is gone does not stop the replicator. `describe` of the
+  drivers leaves a table that is not there without columns instead of
+  failing; `columns()` gives it to `alter` as `nil` and, unless the handler
+  reconnects, fails the session as before. Neither stream tells a `DROP` or
+  `RENAME` of a table that has no changes after it, so a table gone is seen at
+  the start of a session.
+* **Tables loaded alone instead of a full load.** A truncate of a mapped
+  table (Truncate of pgoutput, `TRUNCATE` in the binlog), a table replaced
+  under its name (`DROP TABLE`, `RENAME TABLE` either way, `CREATE OR REPLACE
+  TABLE`, `ALTER TABLE ... RENAME` in the binlog, a new OID in a Relation) and
+  rows of the stream older than the definition of their table (a table map
+  with another number of columns, a Relation that differs after `refresh`:
+  a DDL after the stored position, made while the replicator was away) no
+  longer ask for a full load of everything. The driver tells the Runner
+  (`truncated`, `replaced`, `predates`), the sink records the table to load
+  alone (`refill(id, reason)`, `truncated(id)` with `handlers.truncate`) and
+  sets the flag of `reconnect()`, so the session ends after the current
+  transaction; the position of a DDL is written right away then, so the new
+  session does not start before it. Rows older than the definition are
+  skipped; a session that loaded the table has newer rows than them and
+  skips them without a reconnect (`source.loaded`). The load alone resets
+  function targets and deletes what the spaces have beyond the table, with
+  the triggers, as a full load does, and never empties the spaces. The names
+  of a DDL statement are matched to the mapped tables by database (the
+  default one of the statement when not given) and name, case-insensitive,
+  in any transaction (`CREATE OR REPLACE ... SELECT` of MariaDB has rows).
+  The replicator also keeps the identity a driver gives with the columns
+  (`source.identity`, the OID of PostgreSQL) across sessions: one that
+  changed is a table made anew under the name even when no change came after
+  it, and the table is loaded alone in the session that describes it. The
+  binlog needs no identity: a stream from the stored position brings the DDL
+  again.
 * **Failures.** Every failed session, after it is logged and reported in
   `stat()`, goes to `sink:failed()` as plain data `{ message, code, host,
   port, fatal, reload }`, which crosses from a thread as it is, and from there
@@ -143,12 +190,12 @@ of binlogs: a driver gives it a session on one host.
 | `session:describe(sources)` | the columns of the tables in one query, `{ [source] = columns }`: name, type, kind, supported |
 | `session:position()` | the current position of the source as a string |
 | `session:load(sources, each, done)` | the snapshot of the tables in one query, a `SELECT` of each: `each(source, row)` with values converted, `done(source)` at the end of a table |
-| `session:stream(position, sources, handler)` | changes after the position until an error: `handler:started()`, `handler:commit(changes, position, event_time)`, `handler:heartbeat()`, `handler:refresh(source)` after DDL |
+| `session:stream(position, sources, handler)` | changes after the position until an error: `handler:started()`, `handler:commit(changes, position, event_time)`, `handler:heartbeat()`, `handler:refresh(source)` after DDL, `handler:unmapped(database, table)`, `handler:truncated(source)`, `handler:replaced(source)` (dropped, renamed, made anew), `handler:predates(source)` (rows older than its definition, skipped) |
 | `session:close()` | closes the connection |
 
 A change is `{ source, operation, old, new }`. A failure with `reload` (a
-position the source no longer has, a table changed under the stream) makes
-the next connection begin with a full load. `driver.PORT`, `driver.key(config)`
+position the source no longer has) makes the next connection begin with a
+full load. `driver.PORT`, `driver.key(config)`
 (the default key of the position) and `driver.check(config)` complete it.
 
 ### PostgreSQL
@@ -173,7 +220,9 @@ for that.
 
 A Relation message describes a table before its first change and after DDL;
 its columns are bound by name and type OID to the columns of the source,
-which are described again when they differ. Values come as text in protocol
+which are described again when they or the OID of the table differ. A new
+OID under the name is a table made anew (`replaced`), a Relation that still
+differs predates the table (`predates`). Truncate goes to `truncated`. Values come as text in protocol
 1, printed by the same output functions as the snapshot. A position is
 `slot/X/Y`; a slot that is gone (42704 on `START_REPLICATION`) asks for a
 full load.
@@ -377,7 +426,9 @@ its bit set comes as diffs: a 4-byte length, then for each an operation byte
 length-encoded integers. `MirrorFlayer.MySQL.JSON` keeps JSON as a tree with
 the types of its numbers, applies the diffs to the old document of the before
 image or, when the image lacks it, to the stored one (a `Column.patch` that
-`Store` resolves; it crosses from a thread as data), and renders the tree in
+`Store` resolves; it crosses from a thread as data: applied to the stored
+document it is not idempotent, so a repeat of the stream over a newer load
+applies it twice), and renders the tree in
 the json mode: Lua values, or the text MySQL prints, object keys by length and
 then by bytes as its binary form keeps them, the text of doubles and decimals
 as it was. Opaque values inside JSON (DECIMAL, DATE, TIME, DATETIME,

@@ -101,7 +101,9 @@ end
 
 -- Reads the columns of the source tables from the catalogue in one query:
 -- without dropped and generated columns, in the order pgoutput sends them,
--- { [source] = columns }
+-- { [source] = columns }; a table that does not exist or is not visible has
+-- none. source.identity is the OID of the table, which a table made anew
+-- under the same name does not keep
 function Session:describe(sources)
   local schemas, tables = {}, {}
   for index, source in ipairs(sources) do
@@ -109,7 +111,7 @@ function Session:describe(sources)
     tables[index]  = protocol.literal(source.table)
   end
   local _, rows = self.connection:query(string.format([[
-SELECT n.nspname, c.relname, a.attname, a.atttypid, b.oid, b.typname, b.typtype, b.typcategory
+SELECT n.nspname, c.relname, a.attname, a.atttypid, b.oid, b.typname, b.typtype, b.typcategory, c.oid
   FROM pg_catalog.pg_attribute a
   JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -117,18 +119,18 @@ SELECT n.nspname, c.relname, a.attname, a.atttypid, b.oid, b.typname, b.typtype,
   JOIN pg_catalog.pg_type b ON b.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
  WHERE n.nspname IN (%s) AND c.relname IN (%s) AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = ''
  ORDER BY n.nspname, c.relname, a.attnum]], table.concat(schemas, ', '), table.concat(tables, ', ')))
-  local described = {}
+  local described, relations = {}, {}
   for _, row in ipairs(rows) do
     local key = row[1] .. '\0' .. row[2]
     described[key] = described[key] or {}
+    relations[key] = tonumber(row[9])
     table.insert(described[key], column.describe(row[3], row[4], row[5], row[6], row[7], row[8], self.config))
   end
   local result = {}
   for _, source in ipairs(sources) do
-    result[source] = described[source.database .. '\0' .. source.table]
-    if not result[source] then
-      error(failure(string.format('table %s does not exist or is not visible', source.id)), 0)
-    end
+    local key       = source.database .. '\0' .. source.table
+    result[source]  = described[key]
+    source.identity = relations[key] or source.identity
   end
   return result
 end
@@ -196,8 +198,10 @@ function Session:feedback(reply)
 end
 
 -- Binds a relation to its source: positions of its columns among the
--- columns of the source. The table is described again when they differ; a
--- relation that still differs predates the table, which asks for a full load
+-- columns of the source. The table is described again when they or the OID
+-- differ. A relation that still differs predates the table: its changes are
+-- skipped and the table is loaded alone; one whose OID is the new one of the
+-- table is a table made anew under the name, loaded alone too
 function Session:relation(message)
   local source                     = self.sources[message.namespace .. '.' .. message.name]
   self.relations[message.relation] = message
@@ -223,13 +227,18 @@ function Session:relation(message)
     end
     return result
   end
-  local positions = bind()
+  local positions = source.identity == message.relation and bind() or nil
   if positions == nil then
+    local before = source.identity
     self.handler:refresh(source)
-    positions = bind()
-  end
-  if positions == nil then
-    errors.reload('%s: the stream has other columns than the table; reloading', source.id)
+    positions = source.identity == message.relation and bind() or nil
+    if positions == nil then
+      self.handler:predates(source)
+      return
+    end
+    if before ~= message.relation then
+      self.handler:replaced(source)
+    end
   end
   message.source    = source
   message.positions = positions
@@ -358,7 +367,7 @@ function Session:message(payload)
     for _, id in ipairs(message.relations) do
       local relation = self.relations[id]
       if relation ~= nil and relation.source ~= nil then
-        errors.reload('%s truncated, reloading', relation.source.id)
+        self.handler:truncated(relation.source)
       end
     end
   end

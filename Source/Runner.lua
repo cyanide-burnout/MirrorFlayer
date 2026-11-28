@@ -12,15 +12,23 @@
 --   unmapped(database, table, columns)
 --                                   an unmapped database (table nil) or table met;
 --                                   true when the application handles it
---   columns(id, columns)            bind the targets of a table to its columns
+--   columns(id, columns, identity)  bind the targets of a table to its columns (nil: it
+--                                   is gone); identity (the OID of PostgreSQL) changed:
+--                                   it is loaded alone; true: handlers.alter asks to
+--                                   reconnect, nothing is bound
 --   position()                      the stored position or nil
 --   flags()                         reload, flush: a full load is asked for
 --   load_begin(id, flush)           a table is loaded, its spaces emptied first
 --   load_rows(id, rows)             rows of it
 --   load_finish(id)                 written, deleted, aborts
+--   forget()                        a full load begins: the stored position is taken
+--                                   away until it is done
 --   loaded(state)                   the full load is done at the position
 --   needs(id)                       why it is loaded alone before the stream, or nil
 --   filled(id)                      it was loaded alone
+--   refill(id, reason)              load it alone in a new session after the current
+--                                   transaction
+--   truncated(id)                   it was truncated: handlers.truncate, then refill
 --   resume(state)                   the stream starts at the position
 --   started()                       the source streams
 --   commit(changes, state, time, xid)
@@ -95,16 +103,24 @@ function Runner:adopt()
 end
 
 -- Reads the columns of the source tables (in one query of the driver) and
--- binds the targets to them
+-- binds the targets to them; when handlers.alter asks to reconnect for some,
+-- the session ends after all of them, one reconnect for many tables changed
 function Runner:describe(connection, sources)
   if #sources == 0 then
     return
   end
   local described = connection:describe(sources)
+  local reconnect = false
   for _, source in ipairs(sources) do
-    self.sink:columns(source.id, described[source])
-    source.columns = described[source]
-    source.stale   = false
+    if self.sink:columns(source.id, described[source], source.identity) then
+      reconnect = true
+    else
+      source.columns = described[source]
+      source.stale   = false
+    end
+  end
+  if reconnect then
+    errors.reconnect()
   end
 end
 
@@ -156,11 +172,15 @@ end
 -- Takes the position of the source first, then loads every table; changes
 -- made meanwhile come again from the stream and applying them is idempotent
 function Runner:load(connection, flush)
+  self.sink:forget()
   local state   = connection:position()
   local started = clock.time()
   self.sink:report({ status = 'loading' })
   self:say('info', 'full load at %s%s', state ~= '' and state or '(start)', flush and ', spaces emptied' or '')
   self:fill(connection, self.order, flush)
+  for _, source in ipairs(self.order) do
+    source.loaded = true
+  end
   self.sink:loaded(state)
   self:say('info', 'full load done in %.1f s', clock.time() - started)
   return state
@@ -184,6 +204,7 @@ function Runner:refill(connection)
     self.sink:report({ status = 'loading' })
     self:fill(connection, wanted, false)
     for _, source in ipairs(wanted) do
+      source.loaded = true
       self.sink:filled(source.id)
     end
   end
@@ -199,7 +220,7 @@ function Runner:inspect(source)
     if not done then
       error(result, 0)
     end
-    return result[source]
+    return result[source] or error('it does not exist or is not visible', 0)
   end)
   if not status then
     self:say('warn', '%s: not described: %s', source.id, tostring(described))
@@ -250,6 +271,34 @@ end
 
 function Runner:prepared(xid)
   return self.sink:prepared(xid)
+end
+
+-- A mapped table truncated in the source: handlers.truncate is told, and the
+-- table is loaded alone in a new session after the current transaction, which
+-- resets its function targets and deletes what its spaces have beyond it
+function Runner:truncated(source)
+  self:say('info', '%s: truncated in the source', source.id)
+  self.sink:truncated(source.id)
+end
+
+-- A mapped table replaced in the source (dropped, renamed, made anew): it is
+-- loaded alone in a new session, which describes it again (gone or with other
+-- columns: handlers.alter)
+function Runner:replaced(source)
+  self:say('info', '%s: replaced in the source', source.id)
+  self.sink:refill(source.id, 'replaced in the source')
+end
+
+-- Rows of a table in the stream from before its current definition (a DDL
+-- after the stored position): the driver skips them and the table is loaded
+-- alone in a new session; a session that loaded it has newer rows than these
+function Runner:predates(source)
+  if source.loaded then
+    return
+  end
+  source.loaded = true
+  self:say('info', '%s: the stream has rows from before its definition', source.id)
+  self.sink:refill(source.id, 'the stream has rows from before its definition')
 end
 
 -- An unmapped table met in the stream: once a session the sink decides on its
