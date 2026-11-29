@@ -9,6 +9,7 @@
 --   purge   the position is purged from the binlog: error 1236, full reload
 --   late    a fresh instance started before its space exists
 --   failed  stop() after a failed apply keeps the position before it
+--   xaload  XA prepared before a full load, committed after it: a full load
 --   discover unmapped databases and tables go to handlers.discover, ALTER,
 --           RENAME and TRUNCATE of a mapped table to handlers.alter and
 --           truncate, map() at run time, unmap() and reconnect(tables),
@@ -784,6 +785,28 @@ local function late()
   replica:stop()
 end
 
+-- An XA transaction prepared before a full load and committed after it: the snapshot
+-- does not see its rows and the stream has only its XA COMMIT, so a full load comes
+local function xaload()
+  if SERVER == 'galera' then
+    ok(true, 'Galera has no XA')
+    return
+  end
+  setup_spaces()
+  exec("DELETE FROM Registry.Xa WHERE ID = 50",
+    "XA START 'x50'", "INSERT INTO Registry.Xa VALUES (50, 'fifty')", "XA END 'x50'", "XA PREPARE 'x50'")
+  local replica = replicator()
+  caught_up(replica)
+  local loads = replica:stat().loads
+  ok(box.space.GlobalXa:get(50) == nil, 'XA: x50 prepared before the load is not in it')
+  exec("XA COMMIT 'x50'")
+  wait(function () return replica:stat().loads > loads end, 'a full load after XA COMMIT of x50')
+  caught_up(replica)
+  ok(box.space.GlobalXa:get(50) ~= nil and box.space.GlobalXa:get(50)[2] == 'fifty',
+    'XA: x50 committed after the load comes with the full load its commit asked for')
+  replica:stop()
+end
+
 -- A transaction whose apply fails right after one without changes for the
 -- mapped tables: stop() stores the position before it, not past it, and the
 -- next start applies it
@@ -1412,7 +1435,7 @@ local function documents()
   exec('DROP DATABASE Docs')
 end
 
-local phases = { load = load, resume = resume, purge = purge, late = late, failed = failed, discover = discover,
+local phases = { load = load, resume = resume, purge = purge, late = late, failed = failed, xaload = xaload, discover = discover,
   documents = documents }
 
 local status, problem = pcall(phases[phase] or function () error('unknown phase ' .. tostring(phase), 0) end)

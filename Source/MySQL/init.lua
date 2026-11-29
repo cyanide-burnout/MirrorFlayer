@@ -703,8 +703,11 @@ function Session:resolve(header, decision, xid)
   if decision == 'COMMIT' then
     local packets = self.handler:prepared(xid)
     if packets == nil then
-      self.handler:say('warn', 'XA COMMIT %s without its prepared transaction: it was prepared before the ' ..
-        'position (a full load in between), its changes were not seen', xid)
+      -- Prepared before the position, as when a full load came in between: the snapshot of the load did not
+      -- see its rows and the stream has no events of it, so only a load taken after this commit has them.
+      -- An XA of tables nobody maps reloads once for nothing, which is the lesser of the two
+      errors.reload('XA COMMIT %s without its prepared transaction: it was prepared before the position, ' ..
+        'a full load takes its changes', xid)
     else
       for _, item in ipairs(packets) do
         self:event(item[1], item[2])
