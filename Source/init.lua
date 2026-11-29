@@ -615,14 +615,14 @@ end
 -- XA PREPARE: the events of the transaction are kept with the position in one
 -- box transaction, they are applied by its XA COMMIT
 function Replica:prepare(xid, events, state, event_time)
-  local stats      = self.stats
-  local waiting    = self:waiting(true)
-  stats.position   = state
-  stats.event_time = event_time
+  local stats   = self.stats
+  local waiting = self:waiting(true)
   store.transaction(function ()
     waiting:put(xid, events)
     self:store(state, event_time)
   end)
+  stats.position     = state
+  stats.event_time   = event_time
   self.dirty         = false
   self.stored        = clock.time()
   stats.applied_time = self.stored
@@ -645,14 +645,17 @@ end
 -- the position last (counted in split). Transactions without changes only
 -- move the position, which is written at most once a second, and at once
 -- when reconnect() ends the session, so it does not start before a DDL it
--- has passed. A change is
+-- has passed. The position of a transaction with changes becomes the one
+-- flush() writes only after it is applied: a failed apply leaves the position
+-- before it, so stop() does not store a position past rows never applied.
+-- A change is
 -- { table id, operation, old, new }
 function Replica:commit(changes, state, event_time, xid)
-  local stats      = self.stats
-  stats.position   = state
-  stats.event_time = event_time
+  local stats = self.stats
   if #changes == 0 and xid == nil then
-    self.dirty = true
+    stats.position   = state
+    stats.event_time = event_time
+    self.dirty       = true
     if self.reconnecting or clock.time() - (self.stored or 0) >= 1 then
       self:flush()
     end
@@ -699,6 +702,8 @@ function Replica:commit(changes, state, event_time, xid)
   if not atomic then
     stats.split = stats.split + 1
   end
+  stats.position     = state
+  stats.event_time   = event_time
   self.dirty         = false
   self.stored        = clock.time()
   stats.applied_time = self.stored
