@@ -56,6 +56,11 @@ What is tested on which versions is in *Compatibility*.
   (`Binlog_snapshot_gtid_executed`): a load alone and a full load have an
   exact boundary there, as on MariaDB, without the bounds of Oracle MySQL
   and their loads again. A server without the variable is bounded as before.
+* A transaction whose apply failed no longer moves the position: before, a
+  transaction without changes for the mapped tables right before it left
+  the position to be written, and `stop()` stored it past rows never
+  applied, so the next start went on without them. The position of a
+  transaction with changes is taken only once it is applied.
 
 ## 3.2
 
