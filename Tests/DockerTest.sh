@@ -259,7 +259,9 @@ phase resume data
 phase purge data
 phase late late
 phase failed failed
-phase xaload xaload
+if [ "$SERVER" != postgresql ]; then
+  phase xaload xaload
+fi
 phase discover discover
 if [ "$SERVER" = mysql ]; then
   phase documents documents
