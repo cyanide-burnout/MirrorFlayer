@@ -48,6 +48,15 @@ Requires Tarantool 3.x and
 * or PostgreSQL 12 or later with `wal_level=logical`, free replication slots
   and WAL senders, and a publication of the mapped tables.
 
+What is tested on which versions is in *Compatibility*.
+
+## 3.2.1
+
+* Percona Server tells the GTID set of a consistent snapshot
+  (`Binlog_snapshot_gtid_executed`): a load alone and a full load have an
+  exact boundary there, as on MariaDB, without the bounds of Oracle MySQL
+  and their loads again. A server without the variable is bounded as before.
+
 ## 3.2
 
 * A JSON diff of MySQL without its old document reads the document from the
@@ -520,6 +529,55 @@ apt-get install build-essential tarantool-dev libssl-dev zlib1g-dev libzstd-dev 
 ```
 
 
+## Compatibility
+
+The versions and modes below are the ones the test matrix runs on every
+release (`Tests/MatrixTest.sh`, see *Tests*). Other versions within the
+requirements above (PostgreSQL 12 to 16, for one) speak the same protocols
+but are not run.
+
+| Source | Tested | Position | Boundary of a snapshot | Read besides rows |
+|--------|--------|----------|------------------------|-------------------|
+| MariaDB | 11.8 | GTID (`domain-server-sequence`) | exact: `binlog_snapshot_file` and `_position` of the snapshot through `BINLOG_GTID_POS()` | row images `FULL`, `MINIMAL`, `NOBLOB`, `FULL_NODUP`; compressed events; XA; users of `ed25519`, `parsec`, PAM |
+| MariaDB Galera | 11.8, a cluster of one node | GTID | exact, as MariaDB | the state of the node (`wsrep_ready`, `wsrep_cluster_status`, `wsrep_local_state_comment`): a node out of its cluster is left; no XA |
+| MySQL | 8.4 | GTID set, tags of 8.3 and later; without GTIDs a binlog file and offset | GTID: bounded by the sets before the snapshot and after the load, a duplicate on a unique key between them loads the table again; file and offset: none | partial JSON updates; compressed transactions; XA |
+| Percona Server | 8.0, 8.4 | GTID set (tags with 8.4) | exact: `Binlog_snapshot_gtid_executed` of the snapshot | as MySQL |
+| PostgreSQL | 17 | LSN of a logical slot | exact: a temporary slot with an exported snapshot | `TRUNCATE`; transactions streamed while they run (14 and later) |
+
+Tarantool 3 (`tarantool/tarantool:3`, the latest 3.x) runs everything;
+`thread = 'app'` needs 3.9 or later and is run on `tarantool/tarantool:3.9.0`.
+
+The boundary decides what a repeat of the stream over a load does: under an
+exact one nothing the snapshot has is applied again; with the bounds of
+Oracle MySQL a change between them is applied and may load the table again;
+without one (MySQL file positions) a repeat may hold on a unique key, and
+two columns of one type swapped while away are not seen.
+
+### Test matrix
+
+Each run is one `Tests/DockerTest.sh` with the variables given, all phases
+(`load`, `resume`, `purge`, `late`, `discover`, and `documents` for MySQL and
+Percona Server):
+
+| Run | Variables | What it covers |
+|-----|-----------|----------------|
+| `mariadb` | `SERVER=mariadb` | MariaDB GTIDs, the exact boundary, every type, XA, the authentication plugins of MariaDB |
+| `mysql` | `SERVER=mysql` | MySQL GTIDs with tags, the bounds of a snapshot and the load again on a duplicate between them, XA |
+| `postgresql` | `SERVER=postgresql` | pgoutput, slots, the exported snapshot, streamed transactions, `TRUNCATE`, TOAST |
+| `galera` | `SERVER=galera` | the state checks of a Galera node, a node that leaves its cluster and comes back |
+| `mariadb-thread`, `mysql-thread`, `postgresql-thread` | `THREAD=1`, Tarantool 3.9.0 | the source side in an application thread: its own protocol stack, changes handed over to TX |
+| `mysql-pj-full` | `SERVER=mysql PARTIAL_JSON=1 ROW_IMAGE=FULL` | JSON diffs applied to the old document of the image |
+| `mysql-pj-minimal` | `SERVER=mysql PARTIAL_JSON=1 ROW_IMAGE=MINIMAL` | JSON diffs without their old document: the document read from the source; columns an image lacks kept |
+| `mysql-pj-noblob` | `SERVER=mysql PARTIAL_JSON=1 ROW_IMAGE=NOBLOB` | the same with `NOBLOB` |
+| `mysql-pj-minimal-thread` | `mysql-pj-minimal` with `THREAD=1` | the documents read from the source with the source side in a thread |
+| `mariadb-nodup` | `SERVER=mariadb ROW_IMAGE=FULL_NODUP` | the after image of MariaDB without the unchanged columns |
+| `mysql-files` | `SERVER=mysql GTID=0` | positions of a binlog file and offset, loads without a boundary |
+| `percona84`, `percona80` | `SERVER=mysql SERVER_IMAGE=percona/percona-server:8.4` and `:8.0` | the exact boundary of Percona Server; 8.0 without tagged GTIDs |
+| `percona84-pj-minimal-thread` | Percona 8.4 with `PARTIAL_JSON=1 ROW_IMAGE=MINIMAL THREAD=1` | documents read from the source under the exact boundary, in a thread |
+
+`TLS=on|ca`, `COMPRESS=0`, `BINLOG_COMPRESS=1`, `CLEARTEXT=1` and `GSS=1`
+are run when the code they cover changes, not on every release.
+
 ## Tests
 
 `Tests/DockerTest.sh` builds `Support.so`, runs MariaDB or MySQL with a row-based
@@ -527,7 +585,8 @@ binlog, or PostgreSQL with `wal_level=logical`, and Tarantool 3 in Docker and
 drives `Tests/MirrorFlayerTest.lua` or `Tests/PostgreSQLTest.lua` through
 phases. `SERVER=mariadb|galera|mysql|postgresql` picks the source
 (`mariadb:11.8`, the same as a Galera cluster of one node, `mysql:8.4`,
-`postgres:17`, `SERVER_IMAGE` overrides), `TLS=off|on|ca` the
+`postgres:17`, `SERVER_IMAGE` overrides: `SERVER=mysql
+SERVER_IMAGE=percona/percona-server:8.4` runs Percona Server), `TLS=off|on|ca` the
 connection of the replicator (`ca` verifies against the CA of the server).
 MySQL users authenticate with `caching_sha2_password`, so a run without TLS
 goes through RSA first and the server cache later; PostgreSQL users with
@@ -588,6 +647,14 @@ runs the test there with the same variables:
 
 ```
 SERVER=postgresql TLS=ca Tests/RemoteTest.sh docker-host
+```
+
+`Tests/MatrixTest.sh host` runs the matrix of *Compatibility* on it, one run
+after another, a log per run in `.work/matrix`; runs named after the host run
+alone:
+
+```
+Tests/MatrixTest.sh docker-host percona84 mysql-files
 ```
 
 

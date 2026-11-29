@@ -268,10 +268,10 @@ function Session:read(source, primary, indexes, keys)
 end
 
 -- The position a full load starts the stream at. With GTIDs the tables are
--- read in one consistent snapshot (boundary()): MariaDB tells its position
--- exactly, the stream starts there and repeats nothing; MySQL the set before
--- it, the stream starts there and the second value bounds the tables by it
--- and by the set after the load. Without GTIDs the binlog position before
+-- read in one consistent snapshot (boundary()): MariaDB and Percona Server
+-- tell its position exactly, the stream starts there and repeats nothing;
+-- Oracle MySQL the set before it, the stream starts there and the second
+-- value bounds the tables by it and by the set after the load. Without GTIDs the binlog position before
 -- the load, the tables read one by one, the stream repeating over them
 function Session:position()
   if self.dialect == mariadb then
@@ -284,6 +284,9 @@ function Session:position()
     return exact
   elseif self.dialect == gtid then
     local bounds = self:boundary()
+    if type(bounds) == 'string' then
+      return bounds
+    end
     return bounds.lower, bounds
   end
   return self.dialect.position(self.connection)
@@ -331,8 +334,8 @@ end
 -- Where the snapshot of a load alone stands, before the load: the stream
 -- does not apply to the table the transactions the snapshot has (a repeat of
 -- them over it could hold on a unique key or decode old rows by a new
--- layout). MariaDB tells the binlog position of a consistent snapshot
--- exactly; MySQL marks a GTID executed after the commit in the engine, so
+-- layout). MariaDB and Percona Server tell the position of a consistent
+-- snapshot exactly; MySQL marks a GTID executed after the commit in the engine, so
 -- the set read before the snapshot is in it, a lower bound that is never
 -- ahead of the snapshot. Without GTIDs there is no boundary: the position
 -- before a snapshot may be ahead of it
@@ -350,13 +353,19 @@ function Session:boundary()
       tonumber(offset[2])))
     return type(value) == 'string' and value or nil
   elseif self.dialect == gtid then
-    -- The set before the snapshot, a lower bound: all of it is in the
-    -- snapshot. A transaction committed in the engine but not yet in the set
-    -- may be in it too; the set read after the load, an upper bound, has
-    -- every transaction the snapshot has (load() reads it). Between the two
-    -- a transaction may or may not be there
-    local results = connection:results('SELECT @@GLOBAL.gtid_executed; START TRANSACTION WITH CONSISTENT SNAPSHOT')
+    -- Percona Server tells the set of a consistent snapshot exactly
+    -- (Binlog_snapshot_gtid_executed). Oracle MySQL does not: the set before
+    -- the snapshot, a lower bound, is all in it. A transaction committed in
+    -- the engine but not yet in the set may be in it too; the set read after
+    -- the load, an upper bound, has every transaction the snapshot has
+    -- (load() reads it). Between the two a transaction may or may not be there
+    local results = connection:results('SELECT @@GLOBAL.gtid_executed; START TRANSACTION WITH CONSISTENT SNAPSHOT; ' ..
+      "SHOW STATUS LIKE 'Binlog_snapshot_gtid_executed'")
     self.snapshot = true
+    local exact = results[3][1]
+    if exact then
+      return exact[2]
+    end
     self.bounding = { lower = results[1][1][1] }
     return self.bounding
   end

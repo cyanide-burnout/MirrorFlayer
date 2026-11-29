@@ -27,7 +27,9 @@
 # later) and pam (pam_unix with a system user of the same name), password
 # secret; the test logs in with each of them (AUTH)
 #
-# Support.so is built in a container of the Tarantool image; Source/ is mounted
+# Support.so is built in a container of mirrorflayer-test:<Tarantool image>, the
+# Tarantool image with the compiler and libraries, made once and kept on the
+# host (the KDC of GSS=1 likewise); Source/ is mounted
 # where make install puts the Lua modules and Support.so. Containers are named
 # mirrorflayer-* and removed afterwards, the work directory too. The TT_*
 # variables of the official image switch Tarantool to its cluster config, so
@@ -126,15 +128,25 @@ case "$SERVER" in
     ;;
 esac
 
-# The image the test runs in: the one of Tarantool with the libraries
-# Support.so needs beyond it (libsodium)
-RUN_IMAGE=mirrorflayer-run:$$
+# The image Support.so is built and the test runs in: the one of Tarantool
+# with the compiler and the libraries of Support.so; the image of the KDC
+TEST_IMAGE=mirrorflayer-test:$(printf '%s' "$TARANTOOL_IMAGE" | tr '/:' '--')
+KDC_IMAGE=mirrorflayer-kdc:debian13
 KDC=mirrorflayer-kdc
+
+# Images are made once and kept on the host: packages are installed only when
+# an image is missing, later runs take it as it is
+image() {
+  if ! docker image inspect "$1" >/dev/null 2>&1; then
+    echo "making the image $1"
+    printf 'FROM %s\nRUN apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq %s >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
+      "$2" "$3" | docker build -q -t "$1" - >/dev/null
+  fi
+}
 
 cleanup() {
   docker rm -f -v "$DATABASE" "$TARANTOOL" "$BUILD" "$KDC" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
-  docker rmi "$RUN_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 
@@ -142,12 +154,10 @@ cleanup
 trap cleanup EXIT INT TERM
 mkdir -p "$WORK/data" "$WORK/late" "$WORK/discover" "$WORK/documents" "$WORK/certs" "$WORK/krb"
 
+image "$TEST_IMAGE" "$TARANTOOL_IMAGE" 'gcc make pkg-config libssl-dev zlib1g-dev libzstd-dev libsodium-dev libkrb5-dev'
 echo "building Support.so"
-printf 'FROM %s\nRUN apt-get update -qq >/dev/null && apt-get install -y -qq libsodium23 >/dev/null && rm -rf /var/lib/apt/lists/*\n' \
-  "$TARANTOOL_IMAGE" | docker build -q -t "$RUN_IMAGE" - >/dev/null
-
-docker run --rm --name "$BUILD" -v "$SOURCE:/src" -w /src --entrypoint sh "$TARANTOOL_IMAGE" -c \
-  "apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq gcc make libssl-dev zlib1g-dev libzstd-dev libsodium-dev libkrb5-dev pkg-config >/dev/null 2>&1; make SUPPORT=1 && chown $(id -u):$(id -g) Source/Support.so"
+docker run --rm --name "$BUILD" -v "$SOURCE:/src" -w /src --entrypoint sh "$TEST_IMAGE" -c \
+  "make SUPPORT=1 && chown $(id -u):$(id -g) Source/Support.so"
 
 docker network create "$NETWORK" >/dev/null
 
@@ -158,8 +168,8 @@ printf '%s\n' '[libdefaults]' '  default_realm = MIRRORFLAYER.TEST' '  dns_looku
 if [ "$GSS" = 1 ]; then
   echo "starting a KDC"
   chmod 777 "$WORK/krb"
-  docker run -d --name "$KDC" --network "$NETWORK" -v "$WORK/krb:/krb" debian:13 sh -c '
-    apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq krb5-kdc krb5-admin-server >/dev/null
+  image "$KDC_IMAGE" debian:13 'krb5-kdc krb5-admin-server'
+  docker run -d --name "$KDC" --network "$NETWORK" -v "$WORK/krb:/krb" "$KDC_IMAGE" sh -c '
     cp /krb/krb5.conf /etc/krb5.conf
     kdb5_util create -s -r MIRRORFLAYER.TEST -P master >/dev/null
     kadmin.local -q "addprinc -randkey postgres/mirrorflayer-server" >/dev/null
@@ -239,7 +249,7 @@ phase() {
     -v "$SOURCE:/src:ro" -v "$WORK/$2:/data" -v "$WORK/certs:/certs:ro" -w /src \
     -v "$SOURCE/Source:/usr/share/tarantool/MirrorFlayer:ro" \
     -v "$SOURCE/Source:/usr/lib/x86_64-linux-gnu/tarantool/MirrorFlayer:ro" \
-    --entrypoint env "$RUN_IMAGE" -u TT_APP_NAME -u TT_INSTANCE_NAME \
+    --entrypoint env "$TEST_IMAGE" -u TT_APP_NAME -u TT_INSTANCE_NAME \
     tarantool "$TEST" "$1"
 }
 

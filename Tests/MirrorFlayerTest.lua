@@ -116,6 +116,13 @@ end
 
 exec("SET time_zone = '+00:00'")
 
+-- Tagged GTIDs: MySQL 8.3 and later
+local major, minor = string.match(sql:value('SELECT VERSION()'), '^(%d+)%.(%d+)')
+local TAGS = SERVER == 'mysql' and GTID and tonumber(major) * 100 + tonumber(minor) >= 803
+
+-- Percona Server tells the GTID set of a consistent snapshot exactly
+local PERCONA = SERVER == 'mysql' and #select(2, sql:query("SHOW STATUS LIKE 'Binlog_snapshot_gtid_executed'")) > 0
+
 -- Binlog position of the source as the replicator prints it
 local function gtid()
   if SERVER == 'mysql' and not GTID then
@@ -640,7 +647,7 @@ local function load()
   end
 
   -- A tagged GTID of MySQL 8.3 and later: the position takes the tag
-  if not MARIADB and GTID then
+  if TAGS then
     tagged('load')
     caught_up(replica)
     ok(string.find(replica:stat().position, ':mftag:', 1, true) ~= nil, 'tagged position %s', replica:stat().position)
@@ -676,7 +683,7 @@ local function resume()
   -- Emptied while down: the table is loaded alone, without a full load
   box.space.GlobalGateways:truncate()
   -- The stream asked for after a tagged position, with a tagged GTID after it
-  if not MARIADB and GTID then
+  if TAGS then
     tagged('resume')
   end
   exec('USE Registry',
@@ -1094,6 +1101,34 @@ local function discover()
   caught_up(replica)
   -- Boundaries need GTIDs: with file positions (GTID=0) there are none
   if os.getenv('GTID') ~= '0' then
+    -- The snapshot of a load and its boundary, read by the driver: a
+    -- transaction committed after the snapshot is neither in it nor in the
+    -- boundary. Percona Server tells the set exactly, Oracle MySQL bounds it
+    -- from below and, after the load, from above
+    if SERVER == 'mysql' then
+      exec('CREATE TABLE Fresh.Snap (ID INT UNSIGNED PRIMARY KEY)')
+      local session  = require('MirrorFlayer.MySQL').connect({ user = 'root', password = 'root', timeout = 30 }, HOST, 3306)
+      local before   = gtid()
+      local boundary = session:boundary()
+      exec('INSERT INTO Fresh.Snap VALUES (1)')
+      local after = gtid()
+      local seen  = tonumber(session.connection:value('SELECT COUNT(*) FROM Fresh.Snap'))
+      session:release()
+      session:close()
+      local function bare(value)
+        return type(value) == 'string' and (string.gsub(value, '%s', '')) or value
+      end
+      ok(seen == 0 and before ~= after, 'a transaction after the snapshot is not in it (%d rows)', seen)
+      if PERCONA then
+        ok(type(boundary) == 'string' and bare(boundary) == before,
+          'Percona Server: the boundary is the set of the snapshot (%s, before %s, after %s)', tostring(boundary),
+          before, after)
+      else
+        ok(type(boundary) == 'table' and bare(boundary.lower) == before and bare(boundary.upper) == after,
+          'MySQL: the snapshot bounded by the sets before it and after the load (%s, before %s, after %s)',
+          require('json').encode(boundary), before, after)
+      end
+    end
     -- A load alone has a boundary: the repeat of the stream does not apply to
     -- the table what its snapshot has, so a unique column moved meanwhile does
     -- not hold the repeat on a duplicate
@@ -1245,7 +1280,10 @@ local function documents()
   -- before it and after the load
   local bound = positions.space:get(positions.key)[7]
   bound = type(bound) == 'table' and bound['Docs.Items'] or nil
-  if os.getenv('GTID') ~= '0' then
+  if PERCONA then
+    ok(not bound, 'Percona Server: a full load streams from the set of its snapshot, unbounded (%s)',
+      require('json').encode(bound))
+  elseif os.getenv('GTID') ~= '0' then
     ok(type(bound) == 'table' and type(bound.lower) == 'string' and type(bound.upper) == 'string' and
       positions.space:get(positions.key)[2] == bound.lower,
       'a full load bounds its snapshot and streams from the lower bound (%s)', require('json').encode(bound))

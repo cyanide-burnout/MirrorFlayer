@@ -143,11 +143,13 @@ MySQL). Tarantool 3.x (LuaJIT).
 * **Boundaries of loads alone.** Before a table is loaded alone the driver
   takes the position its snapshot stands at (`session:boundary()`): MariaDB
   starts a consistent snapshot and converts `binlog_snapshot_file` and
-  `_position` with `BINLOG_GTID_POS()`, exact; MySQL reads `gtid_executed`
+  `_position` with `BINLOG_GTID_POS()`, exact; Percona Server tells the set
+  of the snapshot in `Binlog_snapshot_gtid_executed`, exact too, read in the
+  same round trip as below; Oracle MySQL reads `gtid_executed`
   and then starts a consistent snapshot, every GTID of the set being
   committed in the engine before it is there; PostgreSQL makes a temporary
   slot with an exported snapshot, the loader takes it and the slot is dropped
-  at once, the consistent point exact. MySQL has no exact point without
+  at once, the consistent point exact. Oracle MySQL has no exact point without
   `FLUSH TABLES WITH READ LOCK`: it reads `gtid_executed` with the snapshot
   in one round trip, a lower bound (a GTID is in the set only after its
   commit in the engine), and again after the load, an upper bound (every

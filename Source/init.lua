@@ -875,5 +875,5 @@ end
 
 return {
   new      = new,
-  _VERSION = '3.2.0'
+  _VERSION = '3.2.1'
 }
