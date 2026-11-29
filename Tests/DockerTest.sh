@@ -152,7 +152,7 @@ cleanup() {
 
 cleanup
 trap cleanup EXIT INT TERM
-mkdir -p "$WORK/data" "$WORK/late" "$WORK/discover" "$WORK/documents" "$WORK/certs" "$WORK/krb"
+mkdir -p "$WORK/data" "$WORK/late" "$WORK/failed" "$WORK/discover" "$WORK/documents" "$WORK/certs" "$WORK/krb"
 
 image "$TEST_IMAGE" "$TARANTOOL_IMAGE" 'gcc make pkg-config libssl-dev zlib1g-dev libzstd-dev libsodium-dev libkrb5-dev'
 echo "building Support.so"
@@ -258,6 +258,7 @@ phase load data
 phase resume data
 phase purge data
 phase late late
+phase failed failed
 phase discover discover
 if [ "$SERVER" = mysql ]; then
   phase documents documents
