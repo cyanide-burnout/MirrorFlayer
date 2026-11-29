@@ -7,6 +7,7 @@
 --           table whose space was emptied is loaded alone
 --   purge   the slot is dropped while down: full reload
 --   late    a fresh instance started before its space exists
+--   failed  stop() after a failed apply keeps the position before it
 --   discover unmapped schemas and tables go to handlers.discover, ALTER,
 --           RENAME and TRUNCATE of a mapped table to handlers.alter and
 --           truncate, map() at run time, unmap() and reconnect(tables),
@@ -655,6 +656,41 @@ local function late()
   replica:stop()
 end
 
+-- A transaction whose apply fails right after one without changes for the
+-- mapped tables (the publication has all tables): stop() stores the position
+-- before it, not past it, and the next start applies it
+local function failed()
+  setup_spaces()
+  local blocked = true
+  box.space.GlobalLocations:on_replace(function (_, new)
+    if blocked and new ~= nil and new[1] == 700 then
+      error('row 700 is blocked', 0)
+    end
+  end)
+  -- No retry while the test looks: stop() comes before the next session; the
+  -- host that is not there would wait for the retry too
+  local replica = MirrorFlayer.new(settings({ retry = 60, hosts = { HOST } }))
+  replica:map('Registry', 'Locations', 'GlobalLocations', { 'ID', 'Node', 'Kind', 'Link', 'Slot', 'Modified' })
+  replica:start()
+  caught_up(replica)
+  -- Applied, then an unmapped table moves the position without a write, then
+  -- the blocked row fails in the same second
+  exec([[INSERT INTO "Registry"."Locations" ("ID", "Node", "Kind", "Modified") VALUES (699, 9, 'F', '2026-12-13 13:13:13+00')]],
+    [[INSERT INTO "Registry"."Other" ("Value") VALUES ('failed')]],
+    [[INSERT INTO "Registry"."Locations" ("ID", "Node", "Kind", "Modified") VALUES (700, 9, 'F', '2026-12-13 13:13:13+00')]])
+  wait(function () return string.find(tostring(replica:stat().error), 'row 700 is blocked', 1, true) ~= nil end,
+    'the apply of row 700 to fail')
+  replica:stop()
+  ok(box.space.GlobalLocations:get(700) == nil, 'row 700 was not applied before stop()')
+  blocked = false
+  replica = replicator(true)
+  caught_up(replica)
+  ok(box.space.GlobalLocations:get(700) ~= nil, 'row 700 applied after start(): the stored position was before it')
+  ok(replica:stat().loads == 0, 'continued from the stored position without a full load')
+  locations_equal('failed')
+  replica:stop()
+end
+
 -- Unmapped tables go to handlers.discover (the publication has all tables): a
 -- schema is asked about once and an ignored one never again, a table the
 -- handler maps and reconnects for arrives with the rows written before, a
@@ -1000,7 +1036,7 @@ local function discover()
     'DROP SCHEMA "Ignored" CASCADE', 'DELETE FROM "Registry"."Gateways" WHERE "BMC" IN (9, 10)')
 end
 
-local phases = { load = load, resume = resume, purge = purge, late = late, discover = discover }
+local phases = { load = load, resume = resume, purge = purge, late = late, failed = failed, discover = discover }
 
 local status, problem = pcall(phases[phase] or function () error('unknown phase ' .. tostring(phase), 0) end)
 if not status then

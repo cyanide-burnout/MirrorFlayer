@@ -625,7 +625,11 @@ without GTIDs (the position is a binlog file and offset).
 4. `late` — a fresh instance started before its space exists retries, loads
    everything once the space is made, and stops quietly when its fiber is
    cancelled from outside.
-5. `discover` — `handlers.discover` while streaming: a new database ignored
+5. `failed` — the apply of a row fails (a trigger raises) right after a
+   transaction without changes for the mapped tables: `stop()` stores the
+   position before it, and the next start applies the row without a full
+   load.
+6. `discover` — `handlers.discover` while streaming: a new database ignored
    is asked about once and its tables never, a new table mapped by the
    handler with `reconnect()` arrives with the rows written before, a table
    handled without a mapping is asked about again after the reconnect, an
@@ -640,7 +644,7 @@ without GTIDs (the position is a binlog file and offset).
    replicator was stopped: `alter` at the start, rows from before the DDL
    skipped, the table loaded alone, no full load; `handlers.fail` for a host
    that is not there.
-6. `documents` (MySQL) — JSON diffs without their old document (run with
+7. `documents` (MySQL) — JSON diffs without their old document (run with
    `PARTIAL_JSON=1 ROW_IMAGE=MINIMAL`): a diff repeated over a load alone that
    has it, a unique column moved while stopped, a nested path of a row deleted
    later with a load alone that saw the delete, a key changed with a diff and
