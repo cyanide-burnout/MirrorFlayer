@@ -43,21 +43,24 @@ Usage and values are in the [README](../README.md).
   stands for the spaces or a slot that is not the one it belonged to.
 * **Errors.** 1236 (the position is no longer in the binlog) → full load.
   Network and server errors → reconnect to the next host after `retry`
-  seconds. A row image that is not FULL (`binlog_row_image` must be `FULL`),
-  anonymous or tagged GTIDs, partial JSON updates, XA, a missing
-  `MirrorFlayer.Support` when TLS is asked for or a compressed event or
-  transaction comes, and
-  unsupported column types stop the replicator with an error in
-  `stat().error` and the log.
+  seconds. A missing `MirrorFlayer.Support` when TLS is asked for or a
+  compressed event or transaction comes, unsupported column types and
+  mapping errors stop the replicator with an error in `stat().error` and the
+  log. Row images that are not `FULL`, partial JSON updates, tagged GTIDs,
+  MySQL without GTIDs and XA are followed (see below).
 * **Metrics.** `stat()` returns `event_time` (source time of the last applied
   transaction), `applied_time`, `lag` (their difference, 0 after a heartbeat
   of an idle source), counters, `tls` and the last error. With the `metrics` module
   the gauges `mirrorflayer_lag_seconds`, `mirrorflayer_event_timestamp_seconds`
   and `mirrorflayer_applied_timestamp_seconds` (label `name`) are exported.
 
-Requirements on the source: `log_bin`, `binlog_format=ROW`,
-`binlog_row_image=FULL`, GTID (always on in MariaDB, `gtid_mode=ON` in
-MySQL). Tarantool 3.x (LuaJIT).
+Requirements on the source: `log_bin`, `binlog_format=ROW`. Any
+`binlog_row_image` is read, `FULL` keeps the replica exact (an insert of
+`MINIMAL` lacks the defaults of the columns it did not set);
+`binlog_row_metadata` is not used, names and types come from
+`information_schema`. MariaDB streams by GTID, MySQL by GTID with
+`gtid_mode=ON` and by binlog file and offset otherwise. Tarantool 3.x
+(LuaJIT).
 
 * **Galera.** With `wsrep_on`, a node is used only while `wsrep_ready` is ON
   and its cluster status `Primary`: on connect, and every `check` seconds
